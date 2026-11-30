@@ -1,5 +1,16 @@
 local M = {}
 
+-- Hyprland can't blur a window's own pixels, only what's behind it. A
+-- near-zero opacity leaves just that blurred backdrop: at 0.001 the window adds
+-- less than one colour level to any pixel. no_screen_share blacks it out in
+-- screenshots and screen sharing.
+hl.window_rule({
+    name = "window-ignore-blurred",
+    match = { tag = "blurred" },
+    opacity = "0.001 override 0.001 override 0.001 override",
+    no_screen_share = true,
+})
+
 -- Bulletproof dynamic property extraction for HL.Window userdata
 local function get_window_geometry(w)
     local wx, wy, ww, wh
@@ -321,6 +332,28 @@ function M.toggle()
             hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted", window = addr_str }))
             hl.dispatch(hl.dsp.focus({ window = addr_str }))
         end
+    end
+end
+
+function M.toggle_blur()
+    local cursor = hl.get_cursor_pos()
+    local active_win = hl.get_active_window()
+    local windows = hl.get_windows()
+    local target = active_win
+
+    if cursor and type(windows) == "table" and not (active_win and is_hovered_window(active_win, cursor.x, cursor.y)) then
+        local active_ws = active_win and workspace_of(active_win)
+        for _, w in pairs(windows) do
+            if field(w, "visible") and workspace_of(w) == active_ws and is_hovered_window(w, cursor.x, cursor.y) then
+                target = w
+                break
+            end
+        end
+    end
+
+    if target then
+        local sign = has_tag(target, "blurred") and "-" or "+"
+        hl.dispatch(hl.dsp.window.tag({ tag = sign .. "blurred", window = "address:" .. target.address }))
     end
 end
 

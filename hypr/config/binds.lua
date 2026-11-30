@@ -171,5 +171,6 @@ hl.bind(mainMod .. " + ALT + S",   hl.dsp.window.move({ workspace = "m+0" }))
 
 local window_ignore = require("config/window_ignore")
 hl.bind(mainMod .. " + SHIFT + C", window_ignore.toggle)
+hl.bind(mainMod .. " + SHIFT + ALT + C", window_ignore.toggle_blur)
 require("config.drag_group")
 
