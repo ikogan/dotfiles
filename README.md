@@ -147,6 +147,8 @@ next keys you can press. Use `,f`, `,g`, `,d`, and `,c` to see their groups.
 | `,cf` | Format the buffer | conform.nvim |
 | `:FormatToggle` | Turn format-on-save on or off | conform.nvim |
 | `,ig` | Toggle indent guides | indent-blankline |
+| `,mp` / `,mw` | Live browser preview of the Markdown file in Zen (personal) / Edge (work). Mermaid diagrams included; scroll follows the cursor | live-preview.nvim |
+| `,mq` | Stop the browser preview | live-preview.nvim |
 | `,e` | Open a file path relative to the current file | built-in |
 | `,.` | Change the working directory to the current file's folder | built-in |
 | `,h` / `,v` | Horizontal / vertical split | built-in |

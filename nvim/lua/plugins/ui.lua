@@ -139,6 +139,7 @@ return {
                 { "<leader>g", group = "git" },
                 { "<leader>d", group = "diagnostics" },
                 { "<leader>c", group = "code" },
+                { "<leader>m", group = "markdown" },
             },
         },
     },
@@ -154,5 +155,28 @@ return {
     {
         "HiPhish/rainbow-delimiters.nvim",
         event = "BufReadPost",
+    },
+    {
+        "brianhuster/live-preview.nvim",
+        cmd = "LivePreview",
+        dependencies = { "ibhagwan/fzf-lua" },
+        keys = function()
+            local function preview_in(browser)
+                return function()
+                    require("livepreview.config").set({ browser = browser })
+                    vim.cmd("LivePreview start")
+                end
+            end
+            local zen = "zen-browser --new-window"
+            local edge = "flatpak run com.microsoft.Edge --new-window"
+            return {
+                { "<leader>mp", preview_in(zen), desc = "Preview in Zen (personal)" },
+                { "<leader>mw", preview_in(edge), desc = "Preview in Edge (work)" },
+                { "<leader>mq", "<cmd>LivePreview close<cr>", desc = "Stop browser preview" },
+            }
+        end,
+        config = function()
+            require("livepreview.config").set({ picker = "fzf-lua" })
+        end,
     },
 }
