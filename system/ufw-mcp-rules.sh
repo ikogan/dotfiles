@@ -9,7 +9,7 @@ UFW_RULES="/etc/ufw/user.rules"
 NEEDS_INSTALL=10
 
 # MCP server ports (must match scripts/setup-mcp.sh).
-MCP_PORTS=(8180 8280 8380)
+MCP_PORTS=(8180 8280 8380 8480 8580)
 
 has_cmd() {
     command -v "$1" >/dev/null 2>&1

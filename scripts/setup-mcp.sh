@@ -2,7 +2,8 @@
 # vim: set ft=sh ts=2 sw=2 et:
 #
 # setup-mcp — install and enable the user-level systemd services for the MCP
-# servers (kubernetes-mcp-server, mcp-grafana and gitea-mcp), and write the
+# servers (kubernetes-mcp-server, mcp-grafana, gitea-mcp and the read-only
+# UniFi Network and Protect servers), and write the
 # servers listed in harness/config.yaml (these plus any hosted ones) into the
 # OpenCode, Claude Code and Copilot CLI MCP configurations.
 #
@@ -41,7 +42,8 @@ usage() {
   cat <<'EOF'
 usage: setup-mcp [--translate-only | --rebind [--force]]
 
-Sets up the MCP servers (kubernetes-mcp-server, mcp-grafana, gitea-mcp) as
+Sets up the MCP servers (kubernetes-mcp-server, mcp-grafana, gitea-mcp,
+unifi-network-mcp, unifi-protect-mcp) as
 user-level systemd services and rewrites the OpenCode, Claude Code and Copilot
 CLI MCP configs to connect to them over the network (translating "localhost"
 to the docker router IP). Harnesses that aren't installed are skipped.
@@ -73,6 +75,21 @@ HARNESS_CONFIG="$REPO_DIR/harness/config.yaml"
 K8S_PORT="8180"      # kubernetes-mcp-server (mcp/kubernetes-mcp-server.toml)
 GRAFANA_PORT="8280"  # mcp-grafana
 GITEA_PORT="8380"    # gitea-mcp (mcp/gitea-mcp.service)
+UNIFI_NETWORK_PORT="8480"  # unifi-network-mcp (mcp/unifi-network-mcp.service)
+UNIFI_PROTECT_PORT="8580"  # unifi-protect-mcp (mcp/unifi-protect-mcp.service)
+
+# The UniFi servers only run once UNIFI_HOST and UNIFI_USERNAME are set; until
+# then their units are installed but left stopped.
+unifi_configured() {
+  [[ -n "${UNIFI_HOST:-$(dotfilesrc_var UNIFI_HOST)}" \
+    && -n "${UNIFI_USERNAME:-$(dotfilesrc_var UNIFI_USERNAME)}" ]]
+}
+
+# Print the user services that should be running, one per line.
+mcp_services() {
+  printf '%s\n' kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch
+  unifi_configured && printf '%s\n' unifi-network-mcp unifi-protect-mcp
+}
 
 # --- docker router detection ------------------------------------------------
 
@@ -121,9 +138,11 @@ wait_for_docker_router() {
 
 wait_for_mcp_servers() {
   local router="$1" port ready
+  local -a ports=("$K8S_PORT" "$GRAFANA_PORT" "$GITEA_PORT")
+  unifi_configured && ports+=("$UNIFI_NETWORK_PORT" "$UNIFI_PROTECT_PORT")
   for _ in {1..30}; do
     ready=1
-    for port in "$K8S_PORT" "$GRAFANA_PORT" "$GITEA_PORT"; do
+    for port in "${ports[@]}"; do
       # The inner bash expands positional args for its /dev/tcp redirection.
       # shellcheck disable=SC2016
       if ! timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$router" "$port" >/dev/null 2>&1; then
@@ -172,16 +191,21 @@ url_origin() {
   [[ "$1" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://[^/]+) ]] && printf '%s' "${BASH_REMATCH[1]}"
 }
 
-# Print each server from harness/config.yaml as a tab-separated line:
+# Print each server from harness/config.yaml as a line of fields separated by
+# the ASCII unit separator (not tabs: `read` collapses empty tab fields):
 # name, URL (${MCP_ROUTER} and other ${NAME}s filled in), bearer_keyring
-# service (or empty). Servers with an unset ${NAME} are skipped with a warning.
+# service (or empty), and the keyring entry's url. For local servers that url
+# uses "localhost" in place of the docker router IP, which can change. Servers
+# with an unset ${NAME} are skipped with a warning.
 mcp_server_lines() {
-  local router="$1" raw name url service var val
+  local router="$1" raw name url service var val key_url
   has_yq || { yq_missing_warning; return 1; }
   [[ -f "$HARNESS_CONFIG" ]] || { warn "missing $HARNESS_CONFIG"; return 1; }
   raw="$("$YQ" -o json -I 0 '.mcp.servers' "$HARNESS_CONFIG")" || return 1
   while IFS=$'\t' read -r name url service; do
     # shellcheck disable=SC2016  # a literal ${MCP_ROUTER}
+    key_url="${url//'${MCP_ROUTER}'/localhost}"
+    # shellcheck disable=SC2016
     url="${url//'${MCP_ROUTER}'/$router}"
     while [[ "$url" =~ \$\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; do
       var="${BASH_REMATCH[1]}"
@@ -191,19 +215,21 @@ mcp_server_lines() {
         continue 2
       fi
       url="${url//"\${$var}"/${val%/}}"
+      key_url="${key_url//"\${$var}"/${val%/}}"
     done
-    printf '%s\t%s\t%s\n' "$name" "$url" "$service"
+    printf '%s\x1f%s\x1f%s\x1f%s\n' "$name" "$url" "$service" "$(url_origin "$key_url")"
   done < <(jq -r 'to_entries[] | [.key, .value.url, (.value.bearer_keyring // "")] | @tsv' <<< "$raw")
 }
 
 # Prompt for and store any bearer_keyring token that isn't in the keyring yet.
 # Only the full interactive install prompts; otherwise mcp_servers_json warns.
+# Local servers (on localhost) generate their own tokens, so they're skipped.
 ensure_mcp_tokens() {
   local router="$1" name url service origin token
   [[ -t 0 && -t 1 ]] && has_cmd gum && has_cmd secret-tool || return 0
-  while IFS=$'\t' read -r name url service; do
+  while IFS=$'\x1f' read -r name url service origin; do
     [[ -n "$service" ]] || continue
-    origin="$(url_origin "$url")"
+    [[ "$origin" == http://localhost:* ]] && continue
     [[ -n "$(secret-tool lookup service "$service" url "$origin" 2>/dev/null)" ]] && continue
     info "The $name MCP server at $origin needs a token:"
     token="$(gum input --password --prompt "$name token: ")"
@@ -222,15 +248,18 @@ ensure_mcp_tokens() {
 mcp_servers_json() {
   local router="$1" lines name url service origin token out='{}'
   lines="$(mcp_server_lines "$router")" || return 1
-  while IFS=$'\t' read -r name url service; do
+  while IFS=$'\x1f' read -r name url service origin; do
     [[ -n "$name" ]] || continue
     if [[ -z "$service" ]]; then
       out="$(jq -c --arg n "$name" --arg u "$url" '.[$n] = {url: $u}' <<< "$out")"
       continue
     fi
-    origin="$(url_origin "$url")"
     token=""
     has_cmd secret-tool && token="$(secret-tool lookup service "$service" url "$origin" 2>/dev/null)"
+    if [[ -z "$token" && "$origin" == http://localhost:* ]]; then
+      skip_warn "skipping the $name MCP server: its service hasn't started and made its token yet"
+      continue
+    fi
     if [[ -z "$token" ]]; then
       skip_warn "skipping the $name MCP server: no token in the keyring. Store one with:"
       skip_warn "  secret-tool store --label='$name MCP token' service $service url $origin"
@@ -519,18 +548,24 @@ rebind_services() {
   if sync_translated "$MCP_SRC/kubernetes-mcp-server.toml" "$CONFIG_DIR/kubernetes-mcp-server.toml" "$router"; then
     restart+=(kubernetes-mcp-server)
   fi
-  for unit in kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch; do
+  for unit in kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch \
+    unifi-network-mcp unifi-protect-mcp; do
     if sync_translated "$MCP_SRC/$unit.service" "$SYSTEMD_DIR/$unit.service" "$router"; then
       changed+=("$unit")
     fi
   done
-  restart+=("${changed[@]}")
+  # Restart only services that should be running.
+  local -a running
+  mapfile -t running < <(mcp_services)
+  for unit in "${changed[@]}"; do
+    [[ " ${running[*]} " == *" $unit "* ]] && restart+=("$unit")
+  done
 
   if [[ ${#changed[@]} -gt 0 ]]; then
     systemctl --user daemon-reload
   fi
   if [[ "$force" == "1" ]]; then
-    restart=(kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch)
+    restart=("${running[@]}")
   fi
 
   if [[ ${#restart[@]} -gt 0 ]]; then
@@ -612,7 +647,8 @@ main() {
 
   # 3. systemd units (translated).
   local unit
-  for unit in kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch mcp-rebind; do
+  for unit in kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch mcp-rebind \
+    unifi-network-mcp unifi-protect-mcp; do
     if [[ -f "$MCP_SRC/$unit.service" ]]; then
       cp "$MCP_SRC/$unit.service" "$SYSTEMD_DIR/$unit.service"
       translate_localhost "$SYSTEMD_DIR/$unit.service" "$router"
@@ -637,7 +673,16 @@ main() {
     warn "missing $MCP_SRC/gitea-mcp-run.sh"
   fi
 
-  # 3b. Rancher login watcher script (run by rancher-login-watch.service).
+  # 3b. UniFi launcher (read-only HTTP mode; run by the unifi-*-mcp units).
+  if [[ -f "$MCP_SRC/unifi-mcp-run.sh" ]]; then
+    mkdir -p "$HOME/.local/bin"
+    install -m 0755 "$MCP_SRC/unifi-mcp-run.sh" "$HOME/.local/bin/unifi-mcp-run"
+    info "installed $HOME/.local/bin/unifi-mcp-run"
+  else
+    warn "missing $MCP_SRC/unifi-mcp-run.sh"
+  fi
+
+  # 3c. Rancher login watcher script (run by rancher-login-watch.service).
   if [[ -f "$MCP_SRC/rancher-login-watch.sh" ]]; then
     mkdir -p "$HOME/.local/bin"
     install -m 0755 "$MCP_SRC/rancher-login-watch.sh" "$HOME/.local/bin/rancher-login-watch"
@@ -649,7 +694,7 @@ main() {
   # 4. Enable and start the services (autostart with the user session).
   if systemd_user_available; then
     systemctl --user daemon-reload
-    for svc in kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch mcp-rebind; do
+    for svc in $(mcp_services) mcp-rebind; do
       if systemctl --user enable "$svc.service" 2>/dev/null && systemctl --user restart "$svc.service" 2>/dev/null; then
         info "enabled and started $svc.service"
       else
@@ -661,6 +706,10 @@ main() {
       info "enabled and started mcp-rebind.timer"
     else
       warn "failed to enable mcp-rebind.timer"
+    fi
+    if ! unifi_configured; then
+      systemctl --user disable --now unifi-network-mcp.service unifi-protect-mcp.service 2>/dev/null
+      warn "the UniFi MCP servers are off until UNIFI_HOST and UNIFI_USERNAME are in ~/.dotfilesrc"
     fi
     if ! wait_for_mcp_servers "$router"; then
       warn "MCP listeners did not all become ready on $router within 30 seconds"

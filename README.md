@@ -306,26 +306,49 @@ Servers:
 | kubernetes-mcp-server | 8180 | `http://<router>:8180/mcp` |
 | mcp-grafana | 8280 | `http://<router>:8280/mcp` |
 | gitea-mcp | 8380 | `http://<router>:8380/mcp` |
+| unifi-network-mcp (read-only) | 8480 | `http://<router>:8480/mcp` |
+| unifi-protect-mcp (read-only) | 8580 | `http://<router>:8580/mcp` |
 | Atlassian (hosted) | — | `https://mcp.atlassian.com/v2/mcp` |
 | SparkyFitness (self-hosted) | — | `${SPARKYFITNESS_URL}/mcp` |
 
-The Atlassian server runs on Atlassian's side, so nothing is installed for it.
-Each harness signs in with OAuth on first use: run `/mcp` in Claude Code.
+The Atlassian and SparkyFitness servers aren't installed locally. Each harness
+signs in to them with OAuth on first use: run `/mcp` in Claude Code. They
+register themselves as OAuth clients and keep their own tokens, so no keys go
+in the harness configs. SparkyFitness is skipped until `SPARKYFITNESS_URL` is
+set.
 
-SparkyFitness authenticates with an API key (Settings → Developer &
-Integrations → API Key Management; Read-only unless agents should write data)
-sent as a bearer token. The key lives in the libsecret keyring; an interactive
-`setup-mcp` run prompts for it, or store it yourself:
+A server that only takes an API key can use `bearer_keyring: <service>` in
+`harness/config.yaml` instead. The key lives in the libsecret keyring; an
+interactive `setup-mcp` run prompts for it, or store it yourself:
 
 ```bash
-secret-tool store --label='sparky-fitness MCP token' \
-    service sparkyfitness-mcp url "$SPARKYFITNESS_URL"
+secret-tool store --label='<name> MCP token' service <service> url <scheme://host>
 ```
 
-`setup-mcp` copies the key into each harness's MCP config (mode 0600), since
-those tools send the header themselves. Until `SPARKYFITNESS_URL` and the key
-are both set, the server is skipped. Any server in `harness/config.yaml` can use
-this with `bearer_keyring: <service>`.
+`setup-mcp` copies the key into each harness's MCP config (mode 0600) as an
+`Authorization: Bearer` header, since those tools send the header themselves.
+Until the key is stored, the server is skipped.
+
+The UniFi Network and Protect servers ([sirkirby/unifi-mcp](https://github.com/sirkirby/unifi-mcp))
+are installed into `~/.local/share/unifi-mcp/venv` (pinned versions, system
+Python 3.13+) and run read-only: `mcp/unifi-mcp-run.sh` sets `UNIFI_READ_ONLY`,
+which denies every create, update and delete whatever other `UNIFI_POLICY_*`
+settings say, and drops any inherited permission settings. They need a local
+UniFi OS account (not a Ubiquiti SSO account) without two-factor login. The
+project documents an admin account; a View Only role would add a limit on the
+console's side, but it isn't documented to work. Set the console and account in
+`~/.dotfilesrc` and store the password:
+
+```bash
+UNIFI_HOST=192.168.1.1        # in ~/.dotfilesrc; host only, no port
+UNIFI_USERNAME=mcp-readonly   # in ~/.dotfilesrc
+secret-tool store --label='unifi-mcp password' service unifi-mcp url "https://$UNIFI_HOST"
+```
+
+Then run `setup-mcp`. Until both are set the units stay stopped. On first start
+each server generates a bearer token (keyring `service=unifi-mcp-http`,
+`url=http://localhost:<port>`) and refuses requests without it; `setup-mcp`
+copies it into the harness configs.
 
 Grafana credentials (`GRAFANA_URL` / `GRAFANA_SERVICE_ACCOUNT_TOKEN`) are
 written to `~/.config/mcp/mcp-grafana.env` (mode 0600). The URL comes from
@@ -341,7 +364,7 @@ the comment in `mcp/mcp-grafana.service` for how to require a bearer token.
 
 The servers bind to the docker bridge gateway, so a host firewall (ufw)
 blocks container access by default. If ufw is present, `install.sh` checks
-for the rules that allow ports 8180/8280/8380 from the docker bridge subnets
+for the rules that allow ports 8180/8280/8380/8480/8580 from the docker bridge subnets
 and, if any are missing, asks for sudo to add them via `install-system.sh`.
 A system unit, `docker-network-refresh.service`, refreshes UFW rules after each
 Docker start or restart. A user-level `mcp-rebind.timer` also checks the bridge

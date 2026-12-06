@@ -1,0 +1,21 @@
+[Unit]
+Description=UniFi Network MCP Server (read-only)
+Documentation=https://github.com/sirkirby/unifi-mcp
+After=network-online.target
+
+[Service]
+Type=simple
+# secret-tool needs the session bus to read the credentials from the keyring.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+# "localhost" below is translated to the docker router IP by setup-mcp so the
+# server is reachable from containers. Clients must send the bearer token that
+# unifi-mcp-run keeps in the keyring; every write tool is denied.
+ExecStart=%h/.local/bin/unifi-mcp-run network localhost 8480
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=unifi-network-mcp
+
+[Install]
+WantedBy=default.target

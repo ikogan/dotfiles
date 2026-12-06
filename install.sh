@@ -515,6 +515,20 @@ else
     warn "⚠️  Skipping yq installation because temporary directory is unavailable."
 fi
 
+# The UniFi MCP servers (sirkirby/unifi-mcp) need Python 3.13 or newer. They get
+# their own virtualenv, built from the system Python, which unifi-mcp-run uses.
+# Pinned because the read-only settings unifi-mcp-run sets must keep working.
+UNIFI_MCP_PACKAGES=("unifi-network-mcp==0.53.2" "unifi-protect-mcp==0.15.1")
+UNIFI_MCP_VENV="${HOME}/.local/share/unifi-mcp/venv"
+if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 13))' 2>/dev/null; then
+    warn "⚠️  The UniFi MCP servers need Python 3.13 or newer as /usr/bin/python3. Skipping them."
+elif /usr/bin/python3 -m venv "${UNIFI_MCP_VENV}" >/dev/null 2>&1 \
+    && "${UNIFI_MCP_VENV}/bin/pip" install --quiet --upgrade "${UNIFI_MCP_PACKAGES[@]}"; then
+    info "🎉 Successfully installed the UniFi MCP servers!"
+else
+    warn "⚠️  Failed to install the UniFi MCP servers into ${UNIFI_MCP_VENV}."
+fi
+
 dotfilesrc_var() {
     [[ -f "${HOME}/.dotfilesrc" ]] || return 0
     (. "${HOME}/.dotfilesrc" >/dev/null 2>&1; printf '%s' "${!1:-}")
@@ -541,6 +555,14 @@ elif [[ -z "${GITEA_HOST}" ]]; then
 elif ! has_gitea_token; then
     warn "⚠️  Remember to store the Gitea token for gitea-mcp in the keyring:"
     warn "   secret-tool store --label='gitea-mcp token' service gitea-mcp url ${GITEA_HOST}"
+fi
+
+UNIFI_HOST="${UNIFI_HOST:-$(dotfilesrc_var UNIFI_HOST)}"
+if [[ -z "${UNIFI_HOST}" || -z "${UNIFI_USERNAME:-$(dotfilesrc_var UNIFI_USERNAME)}" ]]; then
+    warn "⚠️  Set UNIFI_HOST and UNIFI_USERNAME (a local UniFi OS account) in ~/.dotfilesrc to run the UniFi MCP servers."
+elif has_cmd secret-tool && [[ -z "$(secret-tool lookup service unifi-mcp url "https://${UNIFI_HOST}" 2>/dev/null)" ]]; then
+    warn "⚠️  Remember to store the UniFi account's password for the UniFi MCP servers in the keyring:"
+    warn "   secret-tool store --label='unifi-mcp password' service unifi-mcp url https://${UNIFI_HOST}"
 fi
 
 if ! has_grafana_key; then
