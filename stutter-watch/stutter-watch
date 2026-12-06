@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import glob
+import ipaddress
 import json
 import os
 import platform
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -280,6 +282,7 @@ def inventory() -> dict:
         "variety_config": variety_conf,
         "btrfs_baseline": btrfs,
         "gpu_tools": {name: shutil.which(name) for name in ("gputop", "intel_gpu_top")},
+        "network": network_snapshot(),
         "privacy_note": "Process command lines and file contents are not collected. Current wallpaper is recorded by basename and file metadata only.",
     }
 
@@ -889,6 +892,473 @@ def swap_state() -> list:
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Network: is a game stream's trouble the Wi-Fi, the LAN, or further out?
+# ---------------------------------------------------------------------------
+
+PING_INTERVAL_S = 0.2         # 5 pings/s to the gateway (and to the stream server while one is found)
+STREAM_APPS = ("GeForceNOW",)  # process-name prefixes whose UDP peer is the stream server
+STREAM_PEER_SECONDS = 15
+WIFI_POWER_SAVE_SECONDS = 60
+NET_IFACE_FIELDS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped", "rx_missed_errors")
+STATION_COUNTERS = ("tx retries", "tx failed", "beacon loss", "rx drop misc")
+
+
+def iface_kind(name: str) -> str:
+    base = Path("/sys/class/net") / name
+    if (base / "wireless").exists() or (base / "phy80211").exists():
+        return "wifi"
+    if (base / "device").exists():
+        return "wired"
+    return "virtual"
+
+
+def default_routes() -> dict:
+    routes = {}
+    for family, flag in (("ipv4", "-4"), ("ipv6", "-6")):
+        data, _ = json_command(["ip", "-j", flag, "route", "show", "default"])
+        if data:
+            best = min(data, key=lambda r: r.get("metric", 0))
+            routes[family] = {"dev": best.get("dev"), "gateway": best.get("gateway"), "metric": best.get("metric"),
+                              "kind": iface_kind(best.get("dev") or "")}
+    return routes
+
+
+def net_counters() -> dict:
+    result = {}
+    try:
+        names = [p.name for p in Path("/sys/class/net").iterdir()]
+    except OSError:
+        return result
+    for name in names:
+        kind = iface_kind(name)
+        if kind == "virtual":
+            continue
+        base = Path("/sys/class/net") / name
+        entry = {key: read_int(base / "statistics" / key) or 0 for key in NET_IFACE_FIELDS}
+        entry.update({"kind": kind, "operstate": read_text(base / "operstate"), "speed_mbps": read_int(base / "speed")})
+        result[name] = entry
+    return result
+
+
+def net_rates(cur: dict, prev: dict | None, dt: float) -> dict:
+    rates = {}
+    for name, now_vals in cur.items():
+        row = {"kind": now_vals["kind"], "operstate": now_vals["operstate"], "speed_mbps": now_vals["speed_mbps"]}
+        old = (prev or {}).get(name)
+        if old:
+            delta = {key: now_vals[key] - old[key] for key in NET_IFACE_FIELDS}
+            if all(v >= 0 for v in delta.values()):  # a counter reset (link re-created) skips one sample
+                row.update({"rx_bytes_per_sec": round(delta["rx_bytes"] / dt), "tx_bytes_per_sec": round(delta["tx_bytes"] / dt),
+                            "rx_packets_per_sec": round(delta["rx_packets"] / dt), "tx_packets_per_sec": round(delta["tx_packets"] / dt)})
+                row.update({key: delta[key] for key in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped", "rx_missed_errors") if delta[key]})
+        rates[name] = row
+    return rates
+
+
+def udp_counters() -> dict:
+    result = {}
+    try:
+        lines = [line.split() for line in Path("/proc/net/snmp").read_text().splitlines() if line.startswith("Udp:")]
+        if len(lines) == 2:
+            result.update({key: int(val) for key, val in zip(lines[0][1:], lines[1][1:])
+                           if key in ("InDatagrams", "InErrors", "RcvbufErrors", "SndbufErrors")})
+        for line in Path("/proc/net/snmp6").read_text().splitlines():
+            key, _, val = line.partition(" ")
+            if key in ("Udp6InDatagrams", "Udp6InErrors", "Udp6RcvbufErrors", "Udp6SndbufErrors"):
+                result[key] = int(val.strip())
+    except (OSError, ValueError):
+        pass
+    return result
+
+
+def softnet_counters() -> dict:
+    dropped = squeezed = 0
+    try:
+        for line in Path("/proc/net/softnet_stat").read_text().splitlines():
+            cols = line.split()
+            dropped += int(cols[1], 16)
+            squeezed += int(cols[2], 16)
+    except (OSError, ValueError, IndexError):
+        return {}
+    return {"dropped": dropped, "time_squeeze": squeezed}
+
+
+def counter_delta(cur: dict, prev: dict | None) -> dict | None:
+    if not prev:
+        return None
+    delta = {key: val - prev.get(key, val) for key, val in cur.items()}
+    return None if any(v < 0 for v in delta.values()) else delta
+
+
+def wifi_station(dev: str) -> dict | None:
+    """Link quality for the access point a Wi-Fi interface is connected to."""
+    rc, out, _ = command(["iw", "dev", dev, "station", "dump"], timeout=2.0)
+    if rc != 0 or not out.startswith("Station"):
+        return None
+    info: dict = {"bssid": out.split()[1]}
+    for line in out.splitlines()[1:]:
+        key, _, val = line.strip().partition(":")
+        val = val.strip()
+        try:
+            if key in STATION_COUNTERS:
+                info[key.replace(" ", "_")] = int(val)
+            elif key in ("signal", "signal avg", "beacon signal avg"):
+                info[key.replace(" ", "_") + "_dbm"] = int(val.split()[0])
+            elif key in ("tx bitrate", "rx bitrate"):
+                info[key.replace(" ", "_") + "_mbps"] = float(val.split()[0])
+                info[key.replace(" ", "_")] = val
+            elif key == "expected throughput":
+                info["expected_throughput_mbps"] = float(val.rstrip("Mbps"))
+            elif key == "connected time":
+                info["connected_seconds"] = int(val.split()[0])
+        except (ValueError, IndexError):
+            continue
+    rc, out, _ = command(["iw", "dev", dev, "link"], timeout=2.0)
+    if rc == 0:
+        m = re.search(r"freq:\s*([\d.]+)", out)
+        if m:
+            info["freq_mhz"] = float(m.group(1))
+    return info
+
+
+def wifi_power_save(dev: str) -> bool | None:
+    rc, out, _ = command(["iw", "dev", dev, "get", "power_save"], timeout=2.0)
+    if rc != 0:
+        return None
+    return out.strip().lower().endswith("on")
+
+
+def stream_peer() -> dict | None:
+    """The public UDP peer a streaming app talks to most (its stream server), if any."""
+    rc, out, _ = command(["ss", "-Hunp"], timeout=2.0)
+    if rc != 0:
+        return None
+    seen: Counter = Counter()
+    for line in out.splitlines():
+        m = re.search(r'users:\(\("([^"]+)"', line)
+        fields = line.split()
+        if not m or len(fields) < 4 or not m.group(1).startswith(STREAM_APPS):
+            continue
+        host, _, port = fields[3].rpartition(":")
+        host = host.strip("[]").split("%")[0]
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+            continue
+        seen[(m.group(1), str(addr), port)] += 1
+    if not seen:
+        return None
+    app, ip, port = seen.most_common(1)[0][0]
+    return {"app": app, "ip": ip, "port": port}
+
+
+class Pinger:
+    """A long-running `ping` whose replies (and misses) are kept for window summaries."""
+
+    def __init__(self, target: str):
+        self.target = target
+        self.lock = threading.Lock()
+        self.replies: dict[int, list] = {}  # icmp_seq -> [unix time, rtt ms or None]
+        self.proc = subprocess.Popen(["ping", "-n", "-D", "-O", "-i", str(PING_INTERVAL_S), "-W", "1", target],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self) -> None:
+        pattern = re.compile(r"^\[(\d+\.\d+)\].*icmp_seq=(\d+)(?:.*time=([\d.]+) ms)?")
+        for line in self.proc.stdout:
+            m = pattern.match(line)
+            if not m:
+                continue
+            ts, seq, rtt = float(m.group(1)), int(m.group(2)), m.group(3)
+            with self.lock:
+                if rtt is None:
+                    self.replies.setdefault(seq, [ts, None])
+                elif seq in self.replies:
+                    self.replies[seq][1] = float(rtt)  # late reply after "no answer yet"
+                else:
+                    self.replies[seq] = [ts, float(rtt)]
+                if len(self.replies) > 5000:
+                    for old in sorted(self.replies)[:1000]:
+                        del self.replies[old]
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def stop(self) -> None:
+        if self.alive():
+            self.proc.terminate()
+
+    def window(self, start: float, end: float) -> dict | None:
+        with self.lock:
+            rows = sorted(v for v in self.replies.values() if start <= v[0] <= end)
+        if not rows:
+            return None
+        rtts = [r for _, r in rows if r is not None]
+        out = {"target": self.target, "sent": len(rows), "lost": len(rows) - len(rtts)}
+        if rtts:
+            s = sorted(rtts)
+            out.update({"min_ms": round(s[0], 2), "avg_ms": round(sum(s) / len(s), 2), "p95_ms": round(s[int(0.95 * (len(s) - 1))], 2),
+                        "max_ms": round(s[-1], 2)})
+            if len(rtts) > 1:
+                out["jitter_ms"] = round(sum(abs(a - b) for a, b in zip(rtts, rtts[1:])) / (len(rtts) - 1), 2)
+        return out
+
+
+class NetworkWatch:
+    """Per-sample network state plus continuous pings and Wi-Fi events, for the recorder."""
+
+    def __init__(self, log):
+        self.log = log
+        self.lock = threading.Lock()
+        self.pingers: dict[str, Pinger] = {}
+        self.iw_proc: subprocess.Popen | None = None
+        self.wifi_events: list[tuple[float, str]] = []
+        self.errors: set[str] = set()
+        self.prev: dict = {}
+        self.prev_time: float | None = None
+        self.routes: dict | None = None
+        self.peer: dict | None = None
+        self.last_peer = 0.0
+        self.power_save: dict[str, bool | None] = {}
+        self.last_power_save = 0.0
+        self.gfn = GfnStats(log)
+
+    def unavailable(self, sensor: str, detail: str) -> None:
+        if sensor not in self.errors:
+            self.errors.add(sensor)
+            self.log({"type": "sensor_unavailable", "sensor": sensor, "timestamp": now_iso(), "detail": detail})
+
+    def start(self) -> None:
+        self.gfn.start()
+        if shutil.which("iw"):
+            threading.Thread(target=self.watch_wifi_events, daemon=True).start()
+        else:
+            self.unavailable("iw", "iw is not installed; Wi-Fi link quality and events are not recorded")
+        if not shutil.which("ping"):
+            self.unavailable("ping", "ping is not installed; latency and loss are not recorded")
+
+    def watch_wifi_events(self) -> None:
+        # Scans, roams, and disconnects stall a stream for tens to hundreds of milliseconds.
+        try:
+            proc = subprocess.Popen(["iw", "event", "-t"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError as exc:
+            self.unavailable("iw_event", str(exc))
+            return
+        self.iw_proc = proc
+        for line in proc.stdout:
+            ts_text, _, rest = line.partition(": ")
+            try:
+                ts = float(ts_text)
+            except ValueError:
+                continue
+            text = rest.strip()
+            with self.lock:
+                self.wifi_events.append((ts, text))
+                del self.wifi_events[:-500]
+            self.log({"type": "wifi_event", "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds"),
+                      "unix_time": ts, "event": text})
+
+    def ensure_pinger(self, label: str, target: str | None) -> None:
+        current = self.pingers.get(label)
+        if current is not None and (current.target != target or not current.alive()):
+            current.stop()
+            del self.pingers[label]
+            current = None
+        if target and current is None and shutil.which("ping"):
+            try:
+                self.pingers[label] = Pinger(target)
+            except OSError as exc:
+                self.unavailable("ping", str(exc))
+
+    def stop(self) -> None:
+        for p in self.pingers.values():
+            p.stop()
+        if self.iw_proc is not None and self.iw_proc.poll() is None:
+            self.iw_proc.terminate()
+
+    def sample(self, now: float) -> dict:
+        dt = max(0.001, now - self.prev_time) if self.prev_time else SAMPLE_SECONDS
+        routes = default_routes()
+        if self.routes is not None and routes != self.routes:
+            self.log({"type": "network_route_change", "timestamp": now_iso(), "before": self.routes, "after": routes})
+        self.routes = routes
+        main = routes.get("ipv4") or routes.get("ipv6") or {}
+        self.ensure_pinger("gateway", (routes.get("ipv4") or {}).get("gateway"))
+
+        if now - self.last_peer >= STREAM_PEER_SECONDS:
+            peer = stream_peer()
+            if peer != self.peer:
+                self.log({"type": "stream_peer_change", "timestamp": now_iso(), "before": self.peer, "after": peer})
+            self.peer = peer
+            self.ensure_pinger("stream", (peer or {}).get("ip"))
+            self.last_peer = now
+
+        counters = net_counters()
+        udp = udp_counters()
+        softnet = softnet_counters()
+        wifi = {}
+        refresh_ps = now - self.last_power_save >= WIFI_POWER_SAVE_SECONDS
+        for name, entry in counters.items():
+            if entry["kind"] != "wifi" or entry["operstate"] != "up" or not shutil.which("iw"):
+                continue
+            station = wifi_station(name)
+            if station is None:
+                continue
+            old = self.prev.get("station", {}).get(name)
+            if old and old.get("bssid") == station.get("bssid"):
+                for key in STATION_COUNTERS:
+                    k = key.replace(" ", "_")
+                    if k in station and k in old and station[k] >= old[k]:
+                        station[k + "_delta"] = station[k] - old[k]
+            elif old:
+                self.log({"type": "wifi_roam", "timestamp": now_iso(), "dev": name, "from_bssid": old.get("bssid"), "to_bssid": station.get("bssid")})
+            if refresh_ps:
+                ps = wifi_power_save(name)
+                if name in self.power_save and ps != self.power_save[name]:
+                    self.log({"type": "wifi_power_save_change", "timestamp": now_iso(), "dev": name, "power_save": ps})
+                self.power_save[name] = ps
+            station["power_save"] = self.power_save.get(name)
+            wifi[name] = station
+        if refresh_ps:
+            self.last_power_save = now
+
+        row = {
+            "default_route": routes,
+            "route_kind": main.get("kind"),
+            "interfaces": net_rates(counters, self.prev.get("counters"), dt) if self.prev_time else {k: {"kind": v["kind"], "operstate": v["operstate"], "speed_mbps": v["speed_mbps"]} for k, v in counters.items()},
+            "wifi": wifi,
+            "udp_delta": counter_delta(udp, self.prev.get("udp")),
+            "softnet_delta": counter_delta(softnet, self.prev.get("softnet")),
+            "stream_peer": self.peer,
+            "ping": {label: p.window(now - dt, now) for label, p in self.pingers.items()},
+        }
+        self.prev = {"counters": counters, "udp": udp, "softnet": softnet, "station": {k: v for k, v in wifi.items()}}
+        self.prev_time = now
+        return row
+
+    def window(self, start: float, end: float) -> dict:
+        """Network context for a stutter episode."""
+        with self.lock:
+            events = [{"unix_time": ts, "event": text} for ts, text in self.wifi_events if start - 2 <= ts <= end + 1]
+        return {
+            "route_kind": ((self.routes or {}).get("ipv4") or (self.routes or {}).get("ipv6") or {}).get("kind"),
+            "ping": {label: p.window(start - 2, end + 1) for label, p in self.pingers.items()},
+            "wifi_events": events[:20],
+            "stream_peer": self.peer,
+            "gfn": self.gfn.window(start, end),
+        }
+
+
+GFN_LOG = HOME / ".var/app/com.nvidia.geforcenow/.local/state/NVIDIA/GeForceNOW/geronimo.log"
+GFN_TIME = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3})\]")  # UTC
+GFN_NUMBERS = re.compile(r"([A-Za-z][A-Za-z()%-]*)\s*:\s*(-?\d+(?:\.\d+)?)")
+
+
+def gfn_line_event(line: str) -> tuple[str, dict] | None:
+    """Turns one geronimo.log line into (kind, fields), for the stream statistics worth keeping."""
+    if "FrameStats::" in line:
+        return "frame_stats", {k.replace("(kbps)", "_kbps").replace("(%)", "_pct"): float(v)
+                               for k, v in GFN_NUMBERS.findall(line.split("FrameStats::", 1)[1])}
+    if "Streaming quality[" in line:
+        body = line.split("Streaming quality", 1)[1]
+        return "quality", {k.lower().replace("-", "_"): float(v) for k, v in GFN_NUMBERS.findall(body)}
+    m = re.search(r"Missing frames: \[start=(\d+),end=(\d+)\] lost packets=\[(\d+)\]", line)
+    if m:
+        return "missing_frames", {"start_frame": int(m.group(1)), "end_frame": int(m.group(2)), "lost_packets": int(m.group(3))}
+    if "is dropped by Qos" in line:
+        return "qos_drop", {}
+    m = re.search(r"adaptive queue depth (\d+) => (\d+) for jitter (\d+)us", line)
+    if m:
+        return "jitter_queue", {"from": int(m.group(1)), "to": int(m.group(2)), "jitter_us": int(m.group(3))}
+    m = re.search(r"hasFocus: (\d)\.\s+fullscreen: (\d)", line)
+    if m:
+        return "focus", {"has_focus": m.group(1) == "1", "fullscreen": m.group(2) == "1"}
+    return None
+
+
+class GfnStats:
+    """Follows GeForce NOW's geronimo.log and logs its own stream statistics as events."""
+
+    def __init__(self, log):
+        self.log = log
+        self.lock = threading.Lock()
+        self.recent: list[dict] = []
+        self.qos_drops = 0
+        self.focus: tuple | None = None
+
+    def start(self) -> None:
+        threading.Thread(target=self.follow, daemon=True).start()
+
+    def follow(self) -> None:
+        fh = None
+        inode = None
+        partial = ""
+        while not STOP:
+            try:
+                st = GFN_LOG.stat()
+                if fh is None or st.st_ino != inode or st.st_size < fh.tell():
+                    if fh:
+                        fh.close()
+                    first = fh is None and inode is None
+                    fh, inode, partial = GFN_LOG.open("r", errors="replace"), st.st_ino, ""
+                    if first:
+                        fh.seek(0, os.SEEK_END)  # only new lines; history stays in the log itself
+                chunk = fh.read()
+            except OSError:
+                chunk = ""
+            if chunk:
+                lines = (partial + chunk).split("\n")
+                partial = lines.pop()
+                for line in lines:
+                    self.handle(line)
+            time.sleep(1.0)
+
+    def handle(self, line: str) -> None:
+        m = GFN_TIME.match(line)
+        parsed = gfn_line_event(line)
+        if not m or not parsed:
+            return
+        kind, fields = parsed
+        if kind == "qos_drop":
+            self.qos_drops += 1
+            return
+        if kind == "focus":
+            if (fields["has_focus"], fields["fullscreen"]) == self.focus:
+                return  # GFN repeats this line on every cursor update
+            self.focus = (fields["has_focus"], fields["fullscreen"])
+        ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() + int(m.group(2)) / 1000
+        if kind == "frame_stats":
+            fields["qos_dropped_frames"] = self.qos_drops
+            self.qos_drops = 0
+        event = {"type": "gfn_stream", "kind": kind, "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds"),
+                 "unix_time": ts, **fields}
+        with self.lock:
+            self.recent.append(event)
+            del self.recent[:-400]
+        self.log(event)
+
+    def window(self, start: float, end: float) -> list:
+        with self.lock:
+            return [e for e in self.recent if start - 3 <= e["unix_time"] <= end + 3 and e["kind"] != "frame_stats"][:20]
+
+
+def network_snapshot() -> dict:
+    """One-off network state for a user mark (the recorder holds the continuous view)."""
+    routes = default_routes()
+    wifi = {}
+    for name, entry in net_counters().items():
+        if entry["kind"] == "wifi" and entry["operstate"] == "up" and shutil.which("iw"):
+            station = wifi_station(name)
+            if station is not None:
+                station["power_save"] = wifi_power_save(name)
+                wifi[name] = station
+    main = routes.get("ipv4") or routes.get("ipv6") or {}
+    return {"default_route": routes, "route_kind": main.get("kind"), "wifi": wifi, "stream_peer": stream_peer()}
+
+
 def sample(prev_disks: dict | None, prev_stat: dict | None, prev_time: float | None, prev_proc: dict | None, prev_vm: dict | None, prev_power: dict | None, prev_wallpaper: dict | None, now: float, gpu: dict | None, monitor: dict | None, btrfs: dict | None, layout: dict | None = None, gaming: bool = False) -> tuple[dict, dict, dict, dict, dict, dict, dict]:
     dt = max(0.001, now - prev_time) if prev_time else SAMPLE_SECONDS
     stat = parse_proc_stat()
@@ -1043,8 +1513,9 @@ class Detector:
     * When the game exits, the worst detections are reviewed one notification at a time.
     """
 
-    def __init__(self, events_path: Path):
+    def __init__(self, events_path: Path, net: NetworkWatch | None = None):
         self.events_path = events_path
+        self.net = net
         self.lock = threading.Lock()
         self.triggers: dict[str, PsiTrigger] = {}
         self.arm_errors: set[str] = set()
@@ -1342,6 +1813,8 @@ def _detector_frame_loop(self: Detector) -> None:
                "hitches": ep["hitches"], "worst_ms": round(ep["worst"], 1), "median_ms": round(ep["median"], 2),
                "long_freeze": ep["long_freeze"], "exe": exe,
                "fragmentation_mib_order_ge_9": buddyinfo().get("normal_free_mib_order_ge_9")}
+        if self.net is not None:
+            det["network"] = self.net.window(ep["start"], ep["last"])
         self.log(det)
         with self.lock:
             if self.session is not None:
@@ -1490,7 +1963,9 @@ def run_recorder() -> int:
         # If resuming the same session, avoid fabricated rate deltas on first sample.
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
-        Detector(events_path).start()
+        net = NetworkWatch(lambda obj: append_json(events_path, obj))
+        net.start()
+        Detector(events_path, net).start()
         while not STOP:
             tick_start = time.monotonic()
             now = time.time()
@@ -1573,6 +2048,10 @@ def run_recorder() -> int:
                 row["disk_rates"] = {}
             if previous_power is None:
                 row.pop("rapl_watts", None)
+            try:
+                row["network"] = net.sample(now)
+            except Exception as exc:  # noqa: BLE001 - network telemetry must never stop the sampler
+                net.unavailable("network", repr(exc)[:300])
             sample_file.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
             if row.get("wallpaper_changed"):
                 append_json(events_path, {"type": "wallpaper_changed", "timestamp": row["timestamp"], "wallpaper": current_wallpaper})
@@ -1636,6 +2115,7 @@ def run_recorder() -> int:
             manifest.update({"status": "paused", "paused_at": now_iso(), "pause_reason": "service stopped or user requested stop"})
             save_manifest(path, manifest)
             append_json(events_path, {"type": "recorder_paused", "timestamp": now_iso()})
+        net.stop()
         sample_file.flush()
         sample_file.close()
         return 0
@@ -1684,6 +2164,7 @@ def diagnostics() -> dict:
         "blur_enabled": bool(blur.get("bool", blur.get("int"))) if isinstance(blur, dict) else None,
         "probe_active": probe_state,
         "game_active": game_active(),
+        "network": network_snapshot(),
         "uptime_seconds": float((read_text("/proc/uptime").split() or ["0"])[0]),
     }
 

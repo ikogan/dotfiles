@@ -53,6 +53,25 @@ Sampling runs as the user, not root. Full NVMe SMART/NVMe error-log data is ther
 
 No process command-line arguments, document contents, or network payloads are recorded. Process name/PID, cgroup leaf (usually a systemd unit), CPU, RSS, and read/write rates are recorded to identify responsible workloads. Wallpaper paths are reduced to basenames. Logs are mode 0600 by default; samples are buffered and synced about once per minute to limit filesystem write pressure. The sample log has a 2 GiB safety limit.
 
+## Network and game streams
+
+Every sample has a `network` object:
+
+- `default_route` and `route_kind`: which interface carries traffic (`wifi` or `wired`). Route changes are logged as `network_route_change` events.
+- `interfaces`: per physical interface, link state, speed, byte and packet rates, and any errors or drops in the interval.
+- `wifi`: for a connected Wi-Fi interface, signal (dBm), TX/RX bitrate and MCS, expected throughput, frequency, power save, and per-interval deltas of TX retries, TX failures, beacon loss, and RX drops (from `iw`). A new access point is logged as `wifi_roam`. Scans, roams, and disconnects from `iw event` are logged as `wifi_event`.
+- `ping`: a continuous `ping` five times a second to the default gateway, and to the stream server while a game stream is running. Each sample has sent, lost, min, average, p95, max, and jitter (mean change between consecutive replies) in ms. Loss and jitter to the gateway point at the local network; loss only to the stream server points further out.
+- `stream_peer`: the public UDP address GeForce NOW streams from (from `ss`), logged as `stream_peer_change` when it changes.
+- `udp_delta` and `softnet_delta`: system-wide UDP receive and buffer errors and packets the kernel dropped before processing.
+
+GeForce NOW's own statistics are followed from `geronimo.log` and logged as `gfn_stream` events:
+
+- `frame_stats` (every ~2.5 s): received bitrate (`asr_kbps`), bandwidth use, round trip (`rtd`), frame size, decode, and presentation times, plus frames dropped or skipped.
+- `quality` (every ~11 s): GFN's quality, bandwidth, loss, and latency scores, the server's game FPS, and its stream analysis scores, including `wifiscan`.
+- `missing_frames`, `jitter_queue` (its jitter buffer depth), and `focus` (the stream window gaining or losing focus; GFN drops to 30 fps when it's unfocused).
+
+`stutter_detected` events include a `network` object for the episode: route kind, ping to the gateway and stream server, Wi-Fi events, and GFN events. `user_mark.diagnostics` and `inventory.json` include a network snapshot.
+
 ## Hotkeys and diagnostics
 
 Hotkeys (in `~/.config/hypr/stutter_watch.lua`):
@@ -87,4 +106,4 @@ If the `com.nvidia.geforcenow` user Flatpak is installed, `install.sh` wires it 
 - **Performance profile, idle inhibit, game-active lock:** the menu entry `~/.local/share/applications/com.nvidia.geforcenow.desktop` is changed to run `env STUTTER_WATCH_MANGOHUD=0 game-performance "<NVIDIA launcher>"`, with the original saved as `~/.local/state/stutter-watch/com.nvidia.geforcenow.desktop.orig`. The launcher script itself is left alone, because it overwrites itself when it updates.
 - **MangoHud:** `flatpak override --user com.nvidia.geforcenow --env=MANGOHUD=1 --env=MANGOHUD_CONFIGFILE=~/.config/MangoHud/stutter-watch.conf`, which applies however GFN is launched. This needs the `org.freedesktop.Platform.VulkanLayer.MangoHud` branch that matches GFN's runtime (`flatpak info com.nvidia.geforcenow`).
 - **Frame logs:** the Flatpak keeps a private `~/.local/state`, so its logs land in `~/.var/app/com.nvidia.geforcenow/.local/state/stutter-watch/frametimes/`. The detector watches that folder too (`FRAME_DIRS`).
-- In GFN, a "stutter" can also be network jitter or dropped frames from the stream. To tell them apart, compare detections against GFN's `geronimo.log` under `~/.var/app/com.nvidia.geforcenow/.local/state/NVIDIA/GeForceNOW/`.
+- In GFN, a "stutter" can also be network jitter or dropped frames from the stream. The recorder follows GFN's `geronimo.log` to tell them apart (see [Network and game streams](#network-and-game-streams)).
