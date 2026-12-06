@@ -170,6 +170,9 @@ hl.bind(mainMod .. " + SHIFT + S", hl.dsp.window.move({ workspace = "special" })
 hl.bind(mainMod .. " + S",         hl.dsp.workspace.toggle_special())
 hl.bind(mainMod .. " + ALT + S",   hl.dsp.window.move({ workspace = "m+0" }))
 
+local cursor_watch = require("config/cursor_watch")
+hl.bind(mainMod .. " + SHIFT + ALT + L", cursor_watch.toggle)
+
 local window_ignore = require("config/window_ignore")
 hl.bind(mainMod .. " + SHIFT + C", window_ignore.toggle)
 hl.bind(mainMod .. " + SHIFT + ALT + C", window_ignore.toggle_blur)

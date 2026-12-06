@@ -3,3 +3,4 @@
 -- listed here.
 require("config.groups")
 require("config.user")
+require("config.focus_watch")
