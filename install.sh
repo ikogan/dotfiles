@@ -6,6 +6,22 @@ PATH="${HOME}"/.local/bin:"${PATH}"
 # Krew installs kubectl-krew here; kubectl only finds it on PATH.
 PATH="${KREW_ROOT:-${HOME}/.krew}/bin:${PATH}"
 
+SYSTEM_ARGS=()
+for arg in "$@"; do
+    case "${arg}" in
+        --no-memory|--no-network|--no-io|--io-rebench|--remove-io) SYSTEM_ARGS+=("${arg}") ;;
+        *)
+            echo "Usage: $0 [--no-memory] [--no-network] [--no-io | --io-rebench | --remove-io]" >&2
+            echo "  --no-memory   skip the system memory reclaim and compaction settings" >&2
+            echo "  --no-network  skip preferring wired over Wi-Fi (route metrics and ARP settings)" >&2
+            echo "  --no-io       skip io.cost I/O sharing for the root disk" >&2
+            echo "  --io-rebench  benchmark the root disk for io.cost again" >&2
+            echo "  --remove-io   turn off io.cost and remove its files" >&2
+            exit 2
+            ;;
+    esac
+done
+
 if [[ "${SHELL}" = "/bin/fish" ]] || [[ "${SHELL}" = "/usr/bin/fish" ]]; then
     echo "The fish shell is not supported, change your shell to zsh." 1>&2
     exit 1
@@ -31,6 +47,15 @@ has_battery() {
 
 is_physical_device() {
     has_cmd systemd-detect-virt && ! systemd-detect-virt --quiet
+}
+
+# Succeeds if sudo can run here: already authorized, or the user is in an admin
+# group and there's a terminal to ask for the password.
+can_sudo() {
+    has_cmd sudo || return 1
+    sudo -n true 2>/dev/null && return 0
+    [[ -t 0 ]] || return 1
+    id -nG | grep -qwE 'wheel|sudo|admin'
 }
 
 pushd "${SCRIPTPATH}" &>/dev/null || exit
@@ -887,7 +912,6 @@ if [[ -x "${SCRIPTPATH}/scripts/setup-lint.sh" ]]; then
     "${SCRIPTPATH}/scripts/setup-lint.sh" || warn "⚠️  Linter setup completed with warnings."
 fi
 
-SYSTEM_ARGS=()
 if has_battery && is_physical_device; then
     SYSTEM_ARGS+=("--power")
 fi
@@ -900,12 +924,15 @@ if has_cmd docker; then
     SYSTEM_ARGS+=("--docker")
 fi
 
-if [[ ${#SYSTEM_ARGS[@]} -gt 0 ]]; then
+# install-system.sh decides itself whether memory tuning applies here.
+if [[ "${LOCAL_OS}" == "linux" ]]; then
     system_status=0
     "${SCRIPTPATH}/install-system.sh" "${SYSTEM_ARGS[@]}" || system_status=$?
-    if [[ "${system_status}" -eq 10 ]]; then
+    if [[ "${system_status}" -eq 10 ]] && ! can_sudo; then
+        warn "⚠️  System files need installing, but sudo isn't available here. Re-run install.sh from a terminal as an admin user."
+    elif [[ "${system_status}" -eq 10 ]]; then
         info "Installing system files (needs root)..."
-        if sudo -p "[sudo] password for %u to install system files (power profiles, ufw rules and docker refresh for MCP servers): " \
+        if sudo -p "[sudo] password for %u to install system files (power profiles, ufw rules, docker refresh for MCP servers, memory tuning, network routing, io.cost): " \
             "${SCRIPTPATH}/install-system.sh" "${SYSTEM_ARGS[@]}"; then
             info "🎉 Successfully installed system files!"
         else

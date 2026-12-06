@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply the io.cost model and QoS to the root disk
+After=local-fs.target
+ConditionPathExists=/sys/fs/cgroup/io.cost.qos
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/dotfiles-iocost apply
+
+[Install]
+WantedBy=multi-user.target

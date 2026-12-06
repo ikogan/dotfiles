@@ -55,6 +55,38 @@ Hyprland Settings panel, so it isn't tracked.
 `game-performance` wrapper) and `stutter-watch/uninstall.sh` to remove it. See
 [stutter-watch/README.md](stutter-watch/README.md).
 
+## System tuning
+
+On a physical desktop, laptop, or convertible, `install.sh` runs
+`install-system.sh` with sudo to keep big builds and data jobs from stalling the
+desktop and to keep the network on the faster link. These settings are skipped on servers, VMs, and containers, and when
+sudo isn't available. Flags work on either script.
+
+- **Memory:** `/etc/sysctl.d/99-dotfiles-memory.conf` turns on background
+  memory compaction and starts `kswapd` earlier, so applications don't stall on
+  on-demand reclaim. Skip it with `--no-memory`.
+- **Network:** when wired and Wi-Fi are both connected, wired carries the
+  traffic and Wi-Fi stays up as a fallback.
+  `/etc/NetworkManager/conf.d/90-dotfiles-route-metrics.conf` pins the route
+  metrics (wired 100, Wi-Fi 600), and `/etc/sysctl.d/99-dotfiles-network.conf`
+  makes each interface answer ARP only for its own address. Without the ARP
+  setting, Wi-Fi answers NetworkManager's duplicate-address check for the
+  wired address on the same subnet, and the wired link loses its default
+  route. Needs NetworkManager. Skip it with `--no-network`.
+- **Disk I/O:** the kernel's `io.cost` controller shares the root disk between
+  cgroups by weight, so a build in `system.slice` can't starve the desktop in
+  `user.slice`. The first install benchmarks the disk with `fio` for about 3
+  minutes (raw reads, plus writes to a temporary 16 GiB file in `/var/tmp`) and
+  saves the model in `/var/lib/dotfiles/iocost/`. `dotfiles-iocost.service`
+  applies it at boot. If the benchmark can't run (no `fio`, on battery, less
+  than 20 GiB free, or a busy disk), the kernel's default model is used until a
+  later install can benchmark. `--io-rebench` measures again, `--remove-io`
+  turns it off and removes its files, and `--no-io` skips it. It's also skipped
+  if the root disk is rotating, uses BFQ, or spans several disks.
+
+System dependencies, from your package manager: `fio` (for the `io.cost`
+benchmark).
+
 ## Editors
 
 - **Neovim** (`nvim/`, symlinked to `~/.config/nvim`) is the main editor. It
