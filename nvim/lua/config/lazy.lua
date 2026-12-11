@@ -24,6 +24,34 @@ require("lazy").setup({
 })
 
 local in_container = vim.fn.filereadable("/.dockerenv") == 1
+local stamp = vim.fn.stdpath("state") .. "/lazy-auto-update"
+local interval = 24 * 60 * 60
+
+local function update_due()
+    local stat = vim.uv.fs_stat(stamp)
+    return not stat or os.time() - stat.mtime.sec >= interval
+end
+
+local function auto_update()
+    local fd = io.open(stamp, "w")
+    if fd then
+        fd:close()
+    end
+    local config = require("lazy.core.config")
+    require("lazy").update({ show = false }):wait(function()
+        local names = {}
+        for name, plugin in pairs(config.plugins) do
+            local updated = plugin._.updated
+            if updated and updated.from ~= updated.to then
+                table.insert(names, name)
+            end
+        end
+        if #names > 0 then
+            table.sort(names)
+            vim.notify("Updated " .. table.concat(names, ", "), vim.log.levels.INFO, { title = "lazy.nvim" })
+        end
+    end)
+end
 
 if not in_container then
     vim.api.nvim_create_autocmd("VimEnter", {
@@ -33,45 +61,23 @@ if not in_container then
                 return
             end
 
-            local config = require("lazy.core.config")
-
-            local missing = 0
-            for _, plugin in pairs(config.plugins) do
+            local missing = false
+            for _, plugin in pairs(require("lazy.core.config").plugins) do
                 if not plugin._.installed then
-                    missing = missing + 1
+                    missing = true
+                    break
                 end
-            end
-            if missing > 0 then
-                local choice = vim.fn.confirm(
-                    missing .. " Neovim plugin(s) are not installed. Install them now?",
-                    "&Yes\n&No",
-                    1
-                )
-                if choice == 1 then
-                    vim.cmd("Lazy! install")
-                end
-                return
             end
 
-            require("lazy.manage").check({ show = false, clear = false }):wait(function()
-                require("lazy.manage.checker").fast_check({ report = false })
-                local updates = 0
-                for _, plugin in pairs(config.plugins) do
-                    if plugin._.updates then
-                        updates = updates + 1
+            if missing then
+                require("lazy").install({ show = false }):wait(function()
+                    if update_due() then
+                        auto_update()
                     end
-                end
-                if updates > 0 then
-                    local choice = vim.fn.confirm(
-                        updates .. " Neovim plugin update(s) available. Update now?",
-                        "&Yes\n&No",
-                        2
-                    )
-                    if choice == 1 then
-                        vim.cmd("Lazy! update")
-                    end
-                end
-            end)
+                end)
+            elseif update_due() then
+                auto_update()
+            end
         end,
     })
 end

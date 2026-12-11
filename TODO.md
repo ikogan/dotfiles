@@ -20,6 +20,9 @@ items off as they're verified, and add new work or decisions as they come up.
 - Git hunk keys live under `,g`. `,h` stays the horizontal split.
 - Keymaps only come from plugins that do real work. Keybinding-only wrappers are
   not added.
+- Plugins update automatically and silently, once a day, instead of asking on
+  every start. The updated `lazy-lock.json` lands in the repo through the
+  symlink and gets committed like any other change.
 - Markdown and Mermaid preview opens in the browser (live-preview.nvim), not
   inside the terminal. CLI viewers like glow don't render Mermaid, and terminal
   images through tmux (snacks.nvim plus `mmdc`) are fragile and need Chromium.
@@ -67,7 +70,7 @@ items off as they're verified, and add new work or decisions as they come up.
 - [ ] Generate `nvim/lazy-lock.json` by running `nvim` or `install.sh` once, then commit it
 - [ ] Confirm the treesitter parsers install (check `:checkhealth nvim-treesitter` and `helm` availability)
 - [x] Install djlint into `~/.venv` from `install.sh` (pinned to 1.49.2, on `PATH` via `shared-core.sh`)
-- [x] Plugin prompts on the host: when plugins are missing, Neovim asks to install them at the `lazy-lock.json` versions (`Lazy! install`; `Lazy! restore` skips plugins that aren't installed). When updates exist, it asks to update. Both are skipped in containers and when no UI is attached. `install.sh` installs the pinned versions and parsers without updating.
+- [x] Quiet plugin updates on the host: missing plugins install at the `lazy-lock.json` versions, and plugins update at most once a day, both in the background with no prompt or Lazy window. A notification lists the plugins that changed. The timestamp lives in `~/.local/state/nvim/lazy-auto-update`; delete it to force an update on the next start. Skipped in containers and when no UI is attached. `install.sh` installs the pinned versions and parsers without updating.
 - [x] Hyprland stays out of swap: `install.sh` sets `MemorySwapMax=0` and `MemoryMin=512M` on `wayland-wm@hyprland.desktop.service` when Hyprland is installed.
 - [ ] Install the other formatters and linters on this machine: `stylua`, `shfmt`, `yamlfmt`, `ruff`, `shellcheck`
 - [ ] Sign in to Copilot in Neovim (`:Copilot auth`) and in Vim (`:Copilot setup`)
