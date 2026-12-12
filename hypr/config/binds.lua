@@ -100,6 +100,36 @@ hl.bind(mainMod .. " + CONTROL + Space", hl.dsp.exec_cmd(noctCall .. "panel-togg
 -- code:49 is the key left of 1 (` ~ on US, ² on AZERTY)
 hl.bind(mainMod .. " + code:49",    hl.dsp.exec_cmd(dropkitty .. " toggle"))
 
+-- KeePassXC: bring it to the current workspace, or park it on special:keepass
+-- if it's already focused. Hidden in the tray, its window is unmapped, so run
+-- it again to bring the window back.
+hl.bind(mainMod .. " + K", function()
+    local window = nil
+    for _, w in ipairs(hl.get_windows({ class = "org.keepassxc.KeePassXC" })) do
+        if w.mapped and (w.title == "KeePassXC" or w.title:find("%.kdbx.* %- KeePassXC$")) then
+            window = w
+            break
+        end
+    end
+    if window == nil then
+        hl.exec_cmd(launchPrefix .. "keepassxc")
+        return
+    end
+
+    local selector = "address:" .. window.address
+    local active = hl.get_active_window()
+    local current = hl.get_active_workspace()
+    if active ~= nil and active.address == window.address then
+        hl.dispatch(hl.dsp.window.move({ window = selector, workspace = "special:keepass", follow = false }))
+        return
+    end
+    if window.workspace == nil or window.workspace.id ~= current.id then
+        hl.dispatch(hl.dsp.window.move({ window = selector, workspace = tostring(current.id), follow = false }))
+    end
+    hl.dispatch(hl.dsp.focus({ window = selector }))
+end)
+hl.bind(mainMod .. " + SHIFT + K", hl.dsp.exec_cmd("keepassxc --lock"))
+
 ---------------------------
 ---- HARDWARE CONTROLS ----
 ---------------------------
