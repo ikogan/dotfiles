@@ -1,0 +1,18 @@
+[Unit]
+Description=Wait for the login keyring to unlock before keyring readers start
+Documentation=file://%h/Documents/Code/dotfiles/mcp/keyring-ready.sh
+# Pulled in (Wants=, After=) by the MCP servers that read the keyring at
+# startup, so they don't race pam_gnome_keyring's unlock at login and crash
+# gnome-keyring-daemon. See mcp/keyring-ready.sh.
+Wants=gnome-keyring-daemon.service
+After=gnome-keyring-daemon.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStart=%h/.local/bin/keyring-ready
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=keyring-ready

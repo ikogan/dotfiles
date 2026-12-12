@@ -1,7 +1,9 @@
 [Unit]
 Description=Gitea MCP Server
 Documentation=https://gitea.com/gitea/gitea-mcp
-After=network-online.target
+# Read the keyring only once the login unlock is done (mcp/keyring-ready.sh).
+Wants=keyring-ready.service
+After=network-online.target keyring-ready.service
 
 [Service]
 Type=simple

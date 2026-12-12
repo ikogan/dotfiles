@@ -648,7 +648,7 @@ main() {
   # 3. systemd units (translated).
   local unit
   for unit in kubernetes-mcp-server mcp-grafana gitea-mcp rancher-login-watch mcp-rebind \
-    unifi-network-mcp unifi-protect-mcp; do
+    unifi-network-mcp unifi-protect-mcp keyring-ready; do
     if [[ -f "$MCP_SRC/$unit.service" ]]; then
       cp "$MCP_SRC/$unit.service" "$SYSTEMD_DIR/$unit.service"
       translate_localhost "$SYSTEMD_DIR/$unit.service" "$router"
@@ -680,6 +680,16 @@ main() {
     info "installed $HOME/.local/bin/unifi-mcp-run"
   else
     warn "missing $MCP_SRC/unifi-mcp-run.sh"
+  fi
+
+  # 3b'. Keyring wait (run by keyring-ready.service, which the keyring-reading
+  # servers above pull in so they don't race the login unlock).
+  if [[ -f "$MCP_SRC/keyring-ready.sh" ]]; then
+    mkdir -p "$HOME/.local/bin"
+    install -m 0755 "$MCP_SRC/keyring-ready.sh" "$HOME/.local/bin/keyring-ready"
+    info "installed $HOME/.local/bin/keyring-ready"
+  else
+    warn "missing $MCP_SRC/keyring-ready.sh"
   fi
 
   # 3c. Rancher login watcher script (run by rancher-login-watch.service).

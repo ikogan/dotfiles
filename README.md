@@ -352,6 +352,13 @@ each server generates a bearer token (keyring `service=unifi-mcp-http`,
 `url=http://localhost:<port>`) and refuses requests without it; `setup-mcp`
 copies it into the harness configs.
 
+`gitea-mcp` and the UniFi servers read the keyring as soon as they start, so
+they wait for `keyring-ready.service` (`mcp/keyring-ready.sh`). At login it
+waits until `pam_gnome_keyring` has unlocked the login keyring, then unlocks the
+default collection once. Without it, their simultaneous lookups can crash
+gnome-keyring-daemon right after the login unlock, and the restarted daemon
+comes up locked because PAM passes the password only once.
+
 Grafana credentials (`GRAFANA_URL` / `GRAFANA_SERVICE_ACCOUNT_TOKEN`) are
 written to `~/.config/mcp/mcp-grafana.env` (mode 0600). The URL comes from
 `GRAFANA_URL` in the environment or `~/.dotfilesrc` and is copied into that
