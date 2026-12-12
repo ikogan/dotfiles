@@ -1,0 +1,11 @@
+{
+  "settings": {
+    "glyph": {
+      "label": "Glyph"
+    },
+    "interval_ms": {
+      "label": "Update interval (ms)",
+      "description": "How often to read /proc"
+    }
+  }
+}

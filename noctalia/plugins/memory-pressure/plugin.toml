@@ -1,0 +1,29 @@
+id = "dotfiles/memory-pressure"
+name = "Memory Pressure"
+version = "0.3.0"
+plugin_api = 43
+author = "dotfiles"
+license = "MIT"
+dependencies = []
+tags = ["bar", "system"]
+icon = "container"
+description = "Shows how often programs wait on memory (PSI), with available memory, zram swap and free 2 MiB blocks in the tooltip."
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+
+  [[widget.setting]]
+  key = "glyph"
+  type = "glyph"
+  label_key = "settings.glyph.label"
+  default = "container"
+
+  [[widget.setting]]
+  key = "interval_ms"
+  type = "int"
+  label_key = "settings.interval_ms.label"
+  description_key = "settings.interval_ms.description"
+  default = 2000
+  min = 500
+  max = 10000
