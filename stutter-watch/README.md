@@ -26,9 +26,13 @@ stutter-watch status
 stutter-watch mark "brief freeze while scrolling in browser"
 stutter-watch bundle             # save the whole window
 stutter-watch bundle --hours 3   # or just the last 3 hours
+stutter-watch list               # stutters, in-game stalls and marks, grouped by game
+stutter-watch list --game silk --hours 4
 ```
 
 `mark` is especially useful: record a mark as soon as a stutter is noticed, optionally with a short, non-sensitive note. The timestamp lets a later analysis compare the event with samples immediately before and after it.
+
+`stutter-watch list` prints each game's `stutter_detected`, in-game `stall_episode` and `user_mark` events in local time, with your review answers. Events recorded before they carried a `game` field get one from GeForce NOW's launch log and stream activity, or from the MangoHud log name.
 
 `stutter-watch bundle` writes a `.tar.gz` of the window (or its last `--hours`) to `~/.local/state/stutter-watch/bundles/`, which isn't pruned; delete bundles yourself. It works while recording. Samples are flushed to disk about once a minute, so the newest minute may be missing.
 
@@ -80,6 +84,10 @@ GeForce NOW's own statistics are followed from `geronimo.log` and logged as `gfn
 - `frame_stats` (every ~2.5 s): received bitrate (`asr_kbps`), bandwidth use, round trip (`rtd`), frame size, decode, and presentation times, plus frames dropped or skipped.
 - `quality` (every ~11 s): GFN's quality, bandwidth, loss, and latency scores, the server's game FPS, and its stream analysis scores, including `wifiscan`.
 - `missing_frames`, `jitter_queue` (its jitter buffer depth), and `focus` (the stream window gaining or losing focus; GFN drops to 30 fps when it's unfocused).
+- `stream_start` and `stream_end` (GFN's `Streamer_Start` and `Streamer_Exit` telemetry), with the game.
+- `game_launch`: the title from the `Launch game <title>` line in GFN's `console.log`. GFN draws its menus and the stream in one window, so the window can't tell them apart.
+
+`stutter_detected`, `stall_episode` and `user_mark` events carry a `game`: the streamed title as `<title> (GeForce NOW)` while a stream is running, otherwise the executable from the live MangoHud log.
 
 `stutter_detected` events include a `network` object for the episode: route kind, pings, path reports that overlap it, Wi-Fi events, and GFN events. `user_mark.diagnostics` and `inventory.json` include a network snapshot.
 
@@ -99,7 +107,7 @@ Game detection uses a shared flock on `$XDG_RUNTIME_DIR/game-active.lock`, held 
 The recorder runs a detector alongside the 5-second sampler:
 
 - **Kernel stall alerts (PSI triggers, ~2 s latency)** on Hyprland's service cgroup (compositor, noctalia, Xwayland, hyprpaper), on Steam's cgroup (where Steam games run), and system-wide memory. Each alert becomes a `stall_episode` event.
-- **Game frame times.** The wrapper runs games under MangoHud with `~/.config/MangoHud/stutter-watch.conf`: a small top-left HUD (FPS, 1% low, frame-time graph, CPU/GPU, RAM, swap), toggled with Shift_R+F12. It also writes a per-frame log to `~/.local/state/stutter-watch/frametimes/`, kept for 12 hours like the rest of the data. The detector reads the log live. A frame counts as a hitch if it takes at least 25 ms and at least twice the recent median. Hitches less than 3 s apart form one episode. An episode is reported as a `stutter_detected` event if it has at least 4 hitches or one frame of at least 100 ms. The first 20 s of each log are ignored.
+- **Game frame times.** The wrapper runs games under MangoHud with `~/.config/MangoHud/stutter-watch.conf`: a small top-left HUD (FPS, 1% low, frame-time graph, CPU/GPU, RAM, swap), toggled with Shift_R+F12. It also writes a per-frame log to `~/.local/state/stutter-watch/frametimes/`, kept for 12 hours like the rest of the data. The detector reads the log live. A frame counts as a hitch if it takes at least 25 ms and at least twice the recent median. Hitches less than 3 s apart form one episode. An episode is reported as a `stutter_detected` event if it has at least 4 hitches or one frame of at least 100 ms. The first 20 s of each log are ignored. A frame time is capped at the gap in the log's own `elapsed` clock, because GFN's log sometimes reports a frame "measured from boot" (hours long). A log that was already being written when the recorder started is followed from its end, so a restart doesn't report old episodes again.
 
 When it asks:
 

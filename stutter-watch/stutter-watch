@@ -8,6 +8,7 @@ recorder can run all the time and an investigation can start after the fact.
 from __future__ import annotations
 
 import argparse
+import bisect
 import fcntl
 import glob
 import ipaddress
@@ -1359,6 +1360,10 @@ GFN_NUMBERS = re.compile(r"([A-Za-z][A-Za-z()%-]*)\s*:\s*(-?\d+(?:\.\d+)?)")
 
 def gfn_line_event(line: str) -> tuple[str, dict] | None:
     """Turns one geronimo.log line into (kind, fields), for the stream statistics worth keeping."""
+    if '"name": "Streamer_Start"' in line:
+        return "stream_start", {}
+    if '"name": "Streamer_Exit"' in line:
+        return "stream_end", {}
     m = GFN_SERVER.search(line)
     if m:  # the stream server; GFN's media sockets aren't connected, so `ss` can't show it
         return "server", {"ip": m.group(1), "port": int(m.group(2))}
@@ -1392,23 +1397,25 @@ class GfnStats:
         self.qos_drops = 0
         self.focus: tuple | None = None
         self.server = gfn_last_server()  # in case the recorder starts mid-stream
+        self.game = gfn_game_at(time.time())
         self.last_active = 0.0
 
     def start(self) -> None:
-        threading.Thread(target=self.follow, daemon=True).start()
+        threading.Thread(target=self.follow, args=(GFN_LOG, self.handle), daemon=True).start()
+        threading.Thread(target=self.follow, args=(GFN_CONSOLE, self.handle_console), daemon=True).start()
 
-    def follow(self) -> None:
+    def follow(self, path: Path, handler) -> None:
         fh = None
         inode = None
         partial = ""
         while not STOP:
             try:
-                st = GFN_LOG.stat()
+                st = path.stat()
                 if fh is None or st.st_ino != inode or st.st_size < fh.tell():
                     if fh:
                         fh.close()
                     first = fh is None and inode is None
-                    fh, inode, partial = GFN_LOG.open("r", errors="replace"), st.st_ino, ""
+                    fh, inode, partial = path.open("r", errors="replace"), st.st_ino, ""
                     if first:
                         fh.seek(0, os.SEEK_END)  # only new lines; history stays in the log itself
                 chunk = fh.read()
@@ -1418,8 +1425,18 @@ class GfnStats:
                 lines = (partial + chunk).split("\n")
                 partial = lines.pop()
                 for line in lines:
-                    self.handle(line)
+                    handler(line)
             time.sleep(1.0)
+
+    def handle_console(self, line: str) -> None:
+        hit = gfn_launch_line(line)
+        if not hit:
+            return
+        ts, title = hit
+        with self.lock:
+            self.game = title
+        self.log({"type": "gfn_stream", "kind": "game_launch", "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds"),
+                  "unix_time": ts, "game": title})
 
     def handle(self, line: str) -> None:
         m = GFN_TIME.match(line)
@@ -1443,6 +1460,9 @@ class GfnStats:
         if kind == "frame_stats":
             fields["qos_dropped_frames"] = self.qos_drops
             self.qos_drops = 0
+        if kind in ("stream_start", "stream_end"):
+            with self.lock:
+                fields["game"] = self.game
         event = {"type": "gfn_stream", "kind": kind, "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds"),
                  "unix_time": ts, **fields}
         with self.lock:
@@ -1454,8 +1474,13 @@ class GfnStats:
         """The stream server while a stream is running."""
         with self.lock:
             if self.server and now - self.last_active <= GFN_ACTIVE_SECONDS:
-                return {"app": "GeForceNOW", **self.server}
+                return {"app": "GeForceNOW", "game": self.game, **self.server}
         return None
+
+    def current_game(self, now: float) -> str | None:
+        """The game being streamed, while a stream is running."""
+        with self.lock:
+            return self.game if now - self.last_active <= GFN_ACTIVE_SECONDS else None
 
     def window(self, start: float, end: float) -> list:
         with self.lock:
@@ -1475,6 +1500,63 @@ def gfn_last_server() -> dict | None:
         if m:
             return {"ip": m.group(1), "port": int(m.group(2))}
     return None
+
+
+GFN_CONSOLE = GFN_LOG.with_name("console.log")  # GFN's UI log; local time, rotated to .bak on each start
+GFN_LAUNCH = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\s+\w+\s+ApplicationClass\s+Launch game (.+?) \[")
+
+
+def gfn_launch_line(line: str) -> tuple[float, str] | None:
+    m = GFN_LAUNCH.match(line)
+    if not m:
+        return None
+    return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").timestamp(), m.group(2).strip()
+
+
+def gfn_launches() -> list[tuple[float, str]]:
+    """(time, title) of every game launch still in GFN's current and previous console log."""
+    out = []
+    for path in (GFN_CONSOLE.with_name("console.log.bak"), GFN_CONSOLE):
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        out.extend(hit for hit in map(gfn_launch_line, text.splitlines()) if hit)
+    return sorted(out)
+
+
+def gfn_game_at(ts: float, launches: list[tuple[float, str]] | None = None) -> str | None:
+    """The last game launched in GFN at or before ts."""
+    title = None
+    for t, name in gfn_launches() if launches is None else launches:
+        if t > ts:
+            break
+        title = name
+    return title
+
+
+def live_frame_log_exe(now: float) -> str | None:
+    """The executable behind a MangoHud frame log written in the last 15 s."""
+    try:
+        logs = [p for d in FRAME_DIRS for p in d.glob("*.csv") if now - p.stat().st_mtime < 15]
+    except OSError:
+        return None
+    return max(logs, key=lambda p: p.stat().st_mtime).name.rsplit("_", 2)[0][:60] if logs else None
+
+
+def label_game(exe: str | None, gfn_title: str | None) -> str | None:
+    if gfn_title and (not exe or exe.lower().startswith("geforcenow")):
+        return f"{gfn_title} (GeForce NOW)"
+    return exe or None
+
+
+def game_now(now: float) -> str | None:
+    """The game in front of the user, for one-off records such as marks."""
+    try:
+        streaming = now - GFN_LOG.stat().st_mtime <= GFN_ACTIVE_SECONDS
+    except OSError:
+        streaming = False
+    return label_game(live_frame_log_exe(now), gfn_game_at(now) if streaming else None)
 
 
 def network_snapshot() -> dict:
@@ -1661,9 +1743,14 @@ class Detector:
         self.last_desktop_prompt = 0.0
         self.desktop_prompt_busy = False
         self.seq = 0
+        self.frame_exe: str | None = None
 
     def log(self, obj: dict) -> None:
         log_event(obj)
+
+    def current_game(self, exe: str | None = None) -> str | None:
+        gfn = self.net.gfn.current_game(time.time()) if self.net is not None else None
+        return label_game(exe or self.frame_exe, gfn)
 
     def next_id(self, prefix: str) -> str:
         with self.lock:
@@ -1743,7 +1830,7 @@ class Detector:
                 return
         self.flush_stall(ts, force=True)
         with self.lock:
-            self.stall = {"start": ts, "last": ts, "sources": {label: 1}, "gaming": game_active()}
+            self.stall = {"start": ts, "last": ts, "sources": {label: 1}, "gaming": game_active(), "game": self.current_game()}
 
     def flush_stall(self, now: float, force: bool = False) -> None:
         with self.lock:
@@ -1755,7 +1842,7 @@ class Detector:
             "type": "stall_episode", "id": self.next_id("stall"),
             "timestamp": datetime.fromtimestamp(stall["start"], timezone.utc).isoformat(timespec="milliseconds"),
             "start_unix": stall["start"], "duration_s": round(stall["last"] - stall["start"] + PSI_WINDOW_US / 1e6, 1),
-            "sources": stall["sources"], "gaming": stall["gaming"],
+            "sources": stall["sources"], "gaming": stall["gaming"], "game": stall["game"],
             "fragmentation_mib_order_ge_9": buddyinfo().get("normal_free_mib_order_ge_9"),
             "pressure": psi(),
         }
@@ -1933,6 +2020,9 @@ def _detector_frame_loop(self: Detector) -> None:
     log_start = None
     last_growth = time.time()
     exe = ""
+    prev_elapsed = None
+    started = time.time()
+    skip_partial = False
 
     def finish(ep: dict | None) -> None:
         if not ep:
@@ -1941,7 +2031,7 @@ def _detector_frame_loop(self: Detector) -> None:
                "timestamp": datetime.fromtimestamp(ep["start"], timezone.utc).isoformat(timespec="milliseconds"),
                "start_unix": ep["start"], "duration_s": round(ep["last"] - ep["start"], 1),
                "hitches": ep["hitches"], "worst_ms": round(ep["worst"], 1), "median_ms": round(ep["median"], 2),
-               "long_freeze": ep["long_freeze"], "exe": exe,
+               "long_freeze": ep["long_freeze"], "exe": exe, "game": self.current_game(exe),
                "fragmentation_mib_order_ge_9": buddyinfo().get("normal_free_mib_order_ge_9")}
         if self.net is not None:
             det["network"] = self.net.window(ep["start"], ep["last"])
@@ -1967,8 +2057,15 @@ def _detector_frame_loop(self: Detector) -> None:
                 fh.close()
             finish(episodes.close())
             current, fh, partial, episodes = newest, newest.open("r", errors="replace"), "", FrameEpisodes()
+            prev_elapsed = None
             log_start = mangohud_log_start(newest) or now
+            if log_start < started - 15:
+                # Written before this recorder started: its history was already analyzed
+                # (or predates the recorder), so follow it from the end.
+                fh.seek(0, os.SEEK_END)
+                skip_partial = True
             exe = newest.name.rsplit("_", 2)[0][:60]
+            self.frame_exe = exe
             last_growth = now
             with self.lock:
                 if self.session is not None:
@@ -1979,6 +2076,9 @@ def _detector_frame_loop(self: Detector) -> None:
                 last_growth = now
                 lines = (partial + chunk).split("\n")
                 partial = lines.pop()
+                if skip_partial and lines:
+                    lines.pop(0)  # the seek may have landed mid-line
+                    skip_partial = False
                 for line in lines:
                     cols = line.split(",")
                     if len(cols) < 3:
@@ -1988,6 +2088,11 @@ def _detector_frame_loop(self: Detector) -> None:
                         elapsed = float(cols[-1]) / 1e9
                     except ValueError:
                         continue  # header lines
+                    # GFN's MangoHud log sometimes reports a frame time measured from boot (hours long)
+                    # while its own clock moved a fraction of a second; a frame can't outlast that gap.
+                    if prev_elapsed is not None and elapsed >= prev_elapsed:
+                        ft = min(ft, (elapsed - prev_elapsed) * 1000)
+                    prev_elapsed = elapsed
                     if elapsed < LOG_WARMUP_S:
                         continue
                     finish(episodes.feed(log_start + elapsed, ft))
@@ -1996,6 +2101,7 @@ def _detector_frame_loop(self: Detector) -> None:
                 if now - last_growth > 15:
                     fh.close()
                     fh, current = None, None
+                    self.frame_exe = None
         time.sleep(0.5)
 
 
@@ -2284,13 +2390,90 @@ def mark(text: str) -> int:
     stamp, unix = now_iso(), time.time()  # timestamp of the keypress, before the 1 s measurement
     diag = diagnostics()
     target = segment("events", unix)
-    append_json(target, {"type": "user_mark", "timestamp": stamp, "unix_time": unix, "text": text or "stutter noticed", "diagnostics": diag})
+    append_json(target, {"type": "user_mark", "timestamp": stamp, "unix_time": unix, "text": text or "stutter noticed", "game": game_now(unix), "diagnostics": diag})
     frag = (diag.get("buddyinfo") or {}).get("normal_free_mib_order_ge_9")
     if recorder_running():
         notify("Stutter marked", f"Saved diagnostics. ≥2 MiB free blocks: {frag} MiB" + ("  (blur probe active)" if diag.get("probe_active") else ""))
     else:
         notify("Stutter marked, but not recording", "Diagnostics saved; start stutter-watch.service for the surrounding samples.", "normal")
     print(f"Recorded mark with diagnostics in {target}")
+    return 0
+
+
+def window_events(hours: float | None) -> list[dict]:
+    cutoff = time.time() - hours * 3600 if hours else 0
+    out = []
+    for _, path in segments():
+        if not path.name.startswith("events-"):
+            continue
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (e.get("start_unix") or e.get("unix_time") or 0) >= cutoff:
+                out.append(e)
+    return out
+
+
+def list_command(hours: float | None, game_filter: str | None) -> int:
+    """Stutters, stall episodes in games and marks, grouped by game."""
+    events = window_events(hours)
+    launches = gfn_launches()
+    streaming = sorted(e["unix_time"] for e in events if e.get("type") == "gfn_stream" and e.get("kind") in ("frame_stats", "quality"))
+    answers = {e.get("ref"): e.get("answer") for e in events if e.get("type") == "stutter_confirmation"}
+
+    def streamed(ts: float) -> bool:
+        i = bisect.bisect_left(streaming, ts - GFN_ACTIVE_SECONDS)
+        return i < len(streaming) and streaming[i] <= ts + GFN_ACTIVE_SECONDS
+
+    def game_of(e: dict, ts: float) -> str:
+        if e.get("game"):
+            return e["game"]
+        exe = e.get("exe")
+        gfn = gfn_game_at(ts, launches) if streamed(ts) or (exe or "").lower().startswith("geforcenow") else None
+        return label_game(exe, gfn) or ("desktop" if e.get("type") == "stall_episode" else "unknown")
+
+    groups: dict[str, list[tuple[float, str]]] = {}
+    bogus = 0
+    for e in events:
+        kind = e.get("type")
+        ts = e.get("start_unix") or e.get("unix_time")
+        if not ts:
+            continue
+        if kind == "stutter_detected":
+            if e.get("worst_ms", 0) >= 600_000:
+                bogus += 1  # recorded before the frame-time fix: a frame "measured from boot"
+                continue
+            text = f"stutter  {e.get('duration_s', 0):6.1f} s  worst {e.get('worst_ms', 0):6.0f} ms  {e.get('hitches', 0):3d} hitches"
+        elif kind == "stall_episode" and (e.get("gaming") or e.get("game")):
+            text = f"stall    {e.get('duration_s', 0):6.1f} s  {', '.join(sorted(e.get('sources', {})))}"
+        elif kind == "user_mark":
+            text = f"mark     {e.get('text', '')}"
+        else:
+            continue
+        answer = answers.get(e.get("id"))
+        if answer:
+            text += f"  [you said: {answer}]"
+        game = game_of(e, ts)
+        if game_filter and game_filter.lower() not in game.lower():
+            continue
+        groups.setdefault(game, []).append((ts, text))
+
+    if not groups:
+        print("Nothing recorded in the window" + (f" for '{game_filter}'" if game_filter else "") + ".")
+    for game, rows in sorted(groups.items(), key=lambda kv: min(t for t, _ in kv[1])):
+        rows.sort()
+        print(f"{game}: {len(rows)} event{'s' if len(rows) != 1 else ''}")
+        for ts, text in rows:
+            print(f"  {datetime.fromtimestamp(ts).strftime('%m-%d %H:%M:%S')}  {text}")
+        print()
+    if bogus:
+        print(f"Skipped {bogus} stutter detection{'s' if bogus != 1 else ''} with an impossible frame time (recorded before the fix).")
     return 0
 
 
@@ -2390,6 +2573,9 @@ def main() -> int:
     p_prompts.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     p_bundle = sub.add_parser("bundle", help="Save a .tar.gz of the window for analysis (kept until you delete it)")
     p_bundle.add_argument("--hours", type=float, help="Only the last N hours (default: the whole window)")
+    p_list = sub.add_parser("list", help="List stutters, in-game stalls and marks, grouped by game")
+    p_list.add_argument("--hours", type=float, help="Only the last N hours (default: the whole window)")
+    p_list.add_argument("--game", help="Only games whose name contains this text")
     args = parser.parse_args()
     action = args.action or "run"
     if action == "run":
@@ -2406,6 +2592,8 @@ def main() -> int:
         return prompts_command(args.state)
     if action == "bundle":
         return bundle(args.hours)
+    if action == "list":
+        return list_command(args.hours, args.game)
     return 2
 
 
