@@ -1,5 +1,5 @@
 [Unit]
-Description=Seven-day stutter investigation telemetry recorder
+Description=Always-on stutter and game-stream telemetry recorder (rolling window)
 Documentation=file:%h/.local/share/doc/stutter-watch/README.md
 After=default.target
 

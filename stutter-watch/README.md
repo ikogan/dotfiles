@@ -1,6 +1,6 @@
 # stutter-watch
 
-A low-overhead, seven-day recorder for correlating intermittent desktop stutter with CPU, memory/zram, storage, thermal, GPU, compositor, power-policy, service, and wallpaper activity. It uses Python's standard library plus read-only system tools.
+A low-overhead, always-on recorder for correlating intermittent desktop and game-stream stutter with CPU, memory/zram, storage, thermal, GPU, compositor, power-policy, service, wallpaper, and network activity. It keeps a rolling 12-hour window, so it can run all the time and you can investigate after a gaming session. It uses Python's standard library plus read-only system tools.
 
 Notes about a specific host's investigation (hardware baseline, findings, what was changed) go in `~/.local/state/stutter-watch/NOTES.md`, not here. `stutter-watch bundle` includes that file.
 
@@ -16,34 +16,37 @@ Not installed by the main dotfiles `install.sh`. Run from this directory:
 
 `install.sh` also writes the Hyprland binds below to `~/.config/hypr/stutter_watch.lua` and loads it from `hyprland.lua`; `uninstall.sh` removes both.
 
-## Start / check / mark / stop
+## Start / check / mark / save
 
-The user service is enabled to start at login and resume the same seven-day capture after a reboot or service restart.
+The user service starts at login and records continuously. Anything older than 12 hours is deleted (checked every 5 minutes), so an investigation has to start within 12 hours of the problem. Save the window first if it might take longer.
 
 ```sh
 systemctl --user status stutter-watch.service
 stutter-watch status
 stutter-watch mark "brief freeze while scrolling in browser"
-systemctl --user stop stutter-watch.service
-stutter-watch bundle
+stutter-watch bundle             # save the whole window
+stutter-watch bundle --hours 3   # or just the last 3 hours
 ```
 
-`mark` is especially useful: record a mark as soon as a stutter is noticed, optionally with a short, non-sensitive note. The timestamp lets a later analysis compare the event with samples immediately before and after it. Stopping the service pauses the session; starting it again resumes. After seven days it completes and exits. Start another capture with `stutter-watch new-session`.
+`mark` is especially useful: record a mark as soon as a stutter is noticed, optionally with a short, non-sensitive note. The timestamp lets a later analysis compare the event with samples immediately before and after it.
 
-After the session is complete (or stopped), `stutter-watch bundle` creates a compressed `.tar.gz` beside the session directory for sharing with an analysis tool. It refuses to bundle while recording so the archive is consistent.
+`stutter-watch bundle` writes a `.tar.gz` of the window (or its last `--hours`) to `~/.local/state/stutter-watch/bundles/`, which isn't pruned; delete bundles yourself. It works while recording. Samples are flushed to disk about once a minute, so the newest minute may be missing.
 
 ## Data
 
-The current capture is under:
+The rolling window is under:
 
 ```text
-~/.local/state/stutter-watch/sessions/<session-id>/
+~/.local/state/stutter-watch/rolling/
 ```
 
-- `inventory.json`: host/kernel, CPU, block devices/mounts, running and failed services, selected package versions, Variety settings, initial Btrfs reports, and available telemetry tools.
-- `samples.jsonl`: one compact JSON object every five seconds. Rates are deltas between samples; counters are cumulative where named `*_counters`.
-- `events.jsonl`: user marks, boots/restarts, selected kernel warnings, changes to power/scheduler policy, running/failed services, Hyprland monitor configuration, wallpaper changes, and periodic Btrfs usage snapshots.
-- `manifest.json`: capture times, deadline, status, schema context, and privacy summary.
+- `inventory.json`: host/kernel, CPU, block devices/mounts, running and failed services, selected package versions, Variety settings, initial Btrfs reports, and available telemetry tools. Rewritten each time the recorder starts.
+- `samples-<YYYYMMDDTHH>.jsonl`: one compact JSON object every five seconds, one file per UTC hour. Rates are deltas between samples; counters are cumulative where named `*_counters`.
+- `events-<YYYYMMDDTHH>.jsonl`: user marks, recorder starts/stops, boots, selected kernel warnings, changes to power/scheduler policy, running/failed services, Hyprland monitor configuration, wallpaper changes, periodic Btrfs usage snapshots, network path reports, and GeForce NOW stream statistics.
+
+A segment is deleted once its whole hour is older than 12 hours, so the window holds 12–13 hours. If the window ever exceeds 2 GiB, the oldest segments go first. MangoHud frame logs (below) follow the same 12 hours. Change `RETENTION_HOURS` at the top of the script.
+
+Captures from the old seven-day sessions stay in `~/.local/state/stutter-watch/sessions/` until you delete them.
 
 Most `*_bytes` fields are bytes; `cpu_frequency_khz` is kHz; `sensors_raw` preserves hwmon units (temperature in millidegrees Celsius, fan speed in RPM, power in microwatts); GPU engine values are percentages. CPU and disk rates are interval deltas. The first sample after a start/reboot has no valid interval delta and may have empty rate fields.
 
@@ -60,8 +63,16 @@ Every sample has a `network` object:
 - `default_route` and `route_kind`: which interface carries traffic (`wifi` or `wired`). Route changes are logged as `network_route_change` events.
 - `interfaces`: per physical interface, link state, speed, byte and packet rates, and any errors or drops in the interval.
 - `wifi`: for a connected Wi-Fi interface, signal (dBm), TX/RX bitrate and MCS, expected throughput, frequency, power save, and per-interval deltas of TX retries, TX failures, beacon loss, and RX drops (from `iw`). A new access point is logged as `wifi_roam`. Scans, roams, and disconnects from `iw event` are logged as `wifi_event`.
-- `ping`: a continuous `ping` five times a second to the default gateway, and to the stream server while a game stream is running. Each sample has sent, lost, min, average, p95, max, and jitter (mean change between consecutive replies) in ms. Loss and jitter to the gateway point at the local network; loss only to the stream server points further out.
-- `stream_peer`: the public UDP address GeForce NOW streams from (from `ss`), logged as `stream_peer_change` when it changes.
+- `ping`: continuous pings, summarized per sample as sent, lost, min, average, p95, max, and jitter (mean change between consecutive replies) in ms:
+  - `gateway`: the default gateway, five times a second (the local network and Wi-Fi).
+  - `isp`: the ISP's first hop, found by `mtr`, once a second (the connection to the ISP).
+  - `anchor`: a public reference, `1.1.1.1`, once a second (the internet in general).
+  - `stream`: the stream server while a game stream runs, five times a second. GeForce NOW servers ignore pings, so once an `mtr` report shows that, this pings the hop nearest the server that answers echo requests (for NVIDIA, the transit provider's handoff router) instead; `target` says which.
+
+  Trouble shows up at the first target that has it: only `stream` means the route to the game server; `isp` and everything after it means the ISP connection; `gateway` and everything after it means the local network.
+
+Path reports from `mtr` are logged as `path_report` events, with loss, average, best, worst, and standard deviation for every hop (`label` is `anchor` or `stream`). One to the anchor every 60 seconds, and back-to-back reports of five probes per hop (about 6 s each) to the stream server while a stream runs. A hop with loss that later hops don't have is only rate-limiting its replies to probes; real loss carries on to every hop after it. Stream servers often don't answer probes, so their own hop may show 100% loss.
+- `stream_peer`: the GeForce NOW stream server, read from its `server transport:` line in `geronimo.log` (GFN's media sockets aren't connected, so `ss` can't show it). It counts while GFN has logged stream stats in the last 30 seconds, and changes are logged as `stream_peer_change`.
 - `udp_delta` and `softnet_delta`: system-wide UDP receive and buffer errors and packets the kernel dropped before processing.
 
 GeForce NOW's own statistics are followed from `geronimo.log` and logged as `gfn_stream` events:
@@ -70,7 +81,7 @@ GeForce NOW's own statistics are followed from `geronimo.log` and logged as `gfn
 - `quality` (every ~11 s): GFN's quality, bandwidth, loss, and latency scores, the server's game FPS, and its stream analysis scores, including `wifiscan`.
 - `missing_frames`, `jitter_queue` (its jitter buffer depth), and `focus` (the stream window gaining or losing focus; GFN drops to 30 fps when it's unfocused).
 
-`stutter_detected` events include a `network` object for the episode: route kind, ping to the gateway and stream server, Wi-Fi events, and GFN events. `user_mark.diagnostics` and `inventory.json` include a network snapshot.
+`stutter_detected` events include a `network` object for the episode: route kind, pings, path reports that overlap it, Wi-Fi events, and GFN events. `user_mark.diagnostics` and `inventory.json` include a network snapshot.
 
 ## Hotkeys and diagnostics
 
@@ -88,7 +99,7 @@ Game detection uses a shared flock on `$XDG_RUNTIME_DIR/game-active.lock`, held 
 The recorder runs a detector alongside the 5-second sampler:
 
 - **Kernel stall alerts (PSI triggers, ~2 s latency)** on Hyprland's service cgroup (compositor, noctalia, Xwayland, hyprpaper), on Steam's cgroup (where Steam games run), and system-wide memory. Each alert becomes a `stall_episode` event.
-- **Game frame times.** The wrapper runs games under MangoHud with `~/.config/MangoHud/stutter-watch.conf`: a small top-left HUD (FPS, 1% low, frame-time graph, CPU/GPU, RAM, swap), toggled with Shift_R+F12. It also writes a per-frame log to `~/.local/state/stutter-watch/frametimes/`, kept for 14 days. The detector reads the log live. A frame counts as a hitch if it takes at least 25 ms and at least twice the recent median. Hitches less than 3 s apart form one episode. An episode is reported as a `stutter_detected` event if it has at least 4 hitches or one frame of at least 100 ms. The first 20 s of each log are ignored.
+- **Game frame times.** The wrapper runs games under MangoHud with `~/.config/MangoHud/stutter-watch.conf`: a small top-left HUD (FPS, 1% low, frame-time graph, CPU/GPU, RAM, swap), toggled with Shift_R+F12. It also writes a per-frame log to `~/.local/state/stutter-watch/frametimes/`, kept for 12 hours like the rest of the data. The detector reads the log live. A frame counts as a hitch if it takes at least 25 ms and at least twice the recent median. Hitches less than 3 s apart form one episode. An episode is reported as a `stutter_detected` event if it has at least 4 hitches or one frame of at least 100 ms. The first 20 s of each log are ignored.
 
 When it asks:
 

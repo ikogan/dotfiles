@@ -36,7 +36,7 @@ esac
 has_cmd python3 || { warn "⚠️  python3 not found; stutter-watch needs it."; exit 1; }
 systemctl --user show-environment >/dev/null 2>&1 \
     || { warn "⚠️  systemd user session unavailable."; exit 1; }
-for EACH in hyprctl notify-send gputop mangohud flock; do
+for EACH in hyprctl notify-send gputop mangohud flock ping mtr iw; do
     has_cmd "${EACH}" || warn "⚠️  ${EACH} not found; some stutter-watch data won't be recorded."
 done
 

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Low-overhead, seven-day desktop stutter telemetry recorder (stdlib only)."""
+"""Low-overhead, always-on desktop and game-stream stutter recorder (stdlib only).
+
+Data is kept as hourly segments in a rolling window (RETENTION_HOURS), so the
+recorder can run all the time and an investigation can start after the fact.
+"""
 
 from __future__ import annotations
 
@@ -19,19 +23,19 @@ import subprocess
 import sys
 import tarfile
 import time
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 HOME = Path.home()
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "stutter-watch"
-SESSIONS = STATE / "sessions"
-ACTIVE = STATE / "active-session"
+ROLLING = STATE / "rolling"     # samples-<UTC hour>.jsonl, events-<UTC hour>.jsonl, inventory.json
+BUNDLES = STATE / "bundles"
 LOCK = STATE / "recorder.lock"
 SAMPLE_SECONDS = 5
-DURATION_SECONDS = 7 * 24 * 60 * 60
-MAX_LOG_BYTES = 2 * 1024 * 1024 * 1024
+RETENTION_HOURS = 12            # segments (and MangoHud frame logs) older than this are deleted
+MAX_ROLLING_BYTES = 2 * 1024 * 1024 * 1024  # safety cap: oldest segments go first if exceeded
+PRUNE_SECONDS = 300
 HZ = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 CPU_COUNT = os.cpu_count() or 1
@@ -47,7 +51,6 @@ PROBE_SECONDS = 120
 FRAMETIMES = STATE / "frametimes"          # MangoHud output_folder (see ~/.config/MangoHud/stutter-watch.conf)
 PENDING_REVIEW = STATE / "pending-review.json"
 PROMPTS_OFF = STATE / "prompts-disabled"
-FRAMETIME_KEEP_DAYS = 14
 # Flatpak apps that list ~/.local/state as "persistent" (GeForce NOW) see a private copy of it,
 # so MangoHud's output_folder lands under ~/.var/app/<id>/.local/state/... on the host.
 FRAME_DIRS = (FRAMETIMES, Path.home() / ".var/app/com.nvidia.geforcenow/.local/state/stutter-watch/frametimes")
@@ -128,50 +131,72 @@ def append_json(path: Path, obj: dict) -> None:
         fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def session_dir() -> Path | None:
-    sid = read_text(ACTIVE)
-    if not sid or "/" in sid or sid.startswith("."):
+SEGMENT_NAME = re.compile(r"^(samples|events)-(\d{8}T\d{2})\.jsonl$")
+
+
+def segment(kind: str, ts: float | None = None) -> Path:
+    """The hourly file (UTC hour) that `kind` data at time `ts` belongs in."""
+    hour = datetime.fromtimestamp(time.time() if ts is None else ts, timezone.utc).strftime("%Y%m%dT%H")
+    return ROLLING / f"{kind}-{hour}.jsonl"
+
+
+def segment_start(path: Path) -> float | None:
+    m = SEGMENT_NAME.match(path.name)
+    if not m:
         return None
-    path = SESSIONS / sid
-    return path if path.is_dir() else None
+    return datetime.strptime(m.group(2), "%Y%m%dT%H").replace(tzinfo=timezone.utc).timestamp()
 
 
-def load_manifest(path: Path) -> dict:
+def segments() -> list[tuple[float, Path]]:
+    """All rolling segments, oldest first."""
     try:
-        return json.loads((path / "manifest.json").read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
+        found = [(start, p) for p in ROLLING.iterdir() if (start := segment_start(p)) is not None]
+    except OSError:
+        return []
+    return sorted(found)
 
 
-def save_manifest(path: Path, manifest: dict) -> None:
-    tmp = path / "manifest.json.tmp"
-    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
-    tmp.replace(path / "manifest.json")
+def prune(now: float | None = None) -> list[str]:
+    """Delete segments and MangoHud frame logs that have aged out of the window."""
+    now = time.time() if now is None else now
+    cutoff = now - RETENTION_HOURS * 3600
+    removed = []
+    current = {segment("samples", now), segment("events", now)}
+    for start, path in segments():
+        if start + 3600 <= cutoff and path not in current:  # whole hour older than the window
+            path.unlink(missing_ok=True)
+            removed.append(path.name)
+    remaining = [(start, p) for start, p in segments() if p not in current]
+    total = sum(p.stat().st_size for _, p in segments() if p.exists())
+    while total > MAX_ROLLING_BYTES and remaining:
+        _, path = remaining.pop(0)
+        total -= path.stat().st_size
+        path.unlink(missing_ok=True)
+        removed.append(path.name)
+    for f in (f for d in FRAME_DIRS for f in d.glob("*.csv")):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+                removed.append(f.name)
+        except OSError:
+            pass
+    return removed
 
 
-def start_session() -> Path:
-    SESSIONS.mkdir(parents=True, exist_ok=True)
-    sid = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
-    path = SESSIONS / sid
-    path.mkdir()
-    now = time.time()
-    guide = HOME / ".local/share/doc/stutter-watch/README.md"
-    if guide.is_file():
-        shutil.copyfile(guide, path / "README.md")
-    manifest = {
-        "session_id": sid,
-        "started_at": now_iso(),
-        "started_unix": now,
-        "deadline_unix": now + DURATION_SECONDS,
-        "duration_seconds": DURATION_SECONDS,
-        "sample_interval_seconds": SAMPLE_SECONDS,
-        "status": "recording",
-        "privacy": "No command-line arguments, document contents, or network payloads are recorded. Process names, PIDs, cgroup unit names, hardware metrics, and selected kernel warnings are recorded.",
-    }
-    save_manifest(path, manifest)
-    ACTIVE.write_text(sid + "\n")
-    append_json(path / "events.jsonl", {"type": "session_started", "timestamp": now_iso(), "deadline_unix": manifest["deadline_unix"]})
-    return path
+def log_event(obj: dict) -> None:
+    append_json(segment("events"), obj)
+
+
+def recorder_running() -> bool:
+    try:
+        with LOCK.open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
 
 
 def statvfs(path: str) -> dict | None:
@@ -897,8 +922,12 @@ def swap_state() -> list:
 # ---------------------------------------------------------------------------
 
 PING_INTERVAL_S = 0.2         # 5 pings/s to the gateway (and to the stream server while one is found)
-STREAM_APPS = ("GeForceNOW",)  # process-name prefixes whose UDP peer is the stream server
-STREAM_PEER_SECONDS = 15
+PING_BACKGROUND_INTERVAL_S = 1.0  # 1 ping/s to the ISP's first hop and the public anchor
+PATH_ANCHOR = "1.1.1.1"       # public reference: pinged, and traced with mtr, all the time
+MTR_ANCHOR_SECONDS = 60       # an mtr path report to the anchor this often (also finds the ISP's first hop)
+MTR_ANCHOR_CYCLES = 10
+MTR_STREAM_CYCLES = 5         # back-to-back reports to the stream server while a stream runs (~6 s each)
+GFN_ACTIVE_SECONDS = 30       # a stream counts as running while GFN logged stream stats this recently (~every 11 s)
 WIFI_POWER_SAVE_SECONDS = 60
 NET_IFACE_FIELDS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped", "rx_missed_errors")
 STATION_COUNTERS = ("tx retries", "tx failed", "beacon loss", "rx drop misc")
@@ -1029,40 +1058,40 @@ def wifi_power_save(dev: str) -> bool | None:
     return out.strip().lower().endswith("on")
 
 
-def stream_peer() -> dict | None:
-    """The public UDP peer a streaming app talks to most (its stream server), if any."""
-    rc, out, _ = command(["ss", "-Hunp"], timeout=2.0)
-    if rc != 0:
-        return None
-    seen: Counter = Counter()
-    for line in out.splitlines():
-        m = re.search(r'users:\(\("([^"]+)"', line)
-        fields = line.split()
-        if not m or len(fields) < 4 or not m.group(1).startswith(STREAM_APPS):
-            continue
-        host, _, port = fields[3].rpartition(":")
-        host = host.strip("[]").split("%")[0]
+def first_public_hop(hubs: list) -> str | None:
+    """The first globally routable hop of a path: the ISP's side of the home connection."""
+    for hub in hubs:
         try:
-            addr = ipaddress.ip_address(host)
+            addr = ipaddress.ip_address(hub.get("host") or "")
         except ValueError:
             continue
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
-            continue
-        seen[(m.group(1), str(addr), port)] += 1
-    if not seen:
-        return None
-    app, ip, port = seen.most_common(1)[0][0]
-    return {"app": app, "ip": ip, "port": port}
+        if addr.is_global:
+            return str(addr)
+    return None
+
+
+def mtr_report(target: str, cycles: int) -> tuple[list | None, str | None]:
+    """Per-hop loss and latency to `target` from one `mtr` report (cycles probes per hop, 1 s apart)."""
+    rc, out, err = command(["mtr", "-n", "--json", "-c", str(cycles), target], timeout=cycles * 2 + 20)
+    if rc != 0:
+        return None, (err or out or f"exit status {rc}")[:300]
+    try:
+        hubs = json.loads(out)["report"]["hubs"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        return None, f"unexpected mtr output: {exc}"
+    return [{"hop": h.get("count"), "host": h.get("host"), "loss_pct": h.get("Loss%"), "sent": h.get("Snt"),
+             "avg_ms": h.get("Avg"), "best_ms": h.get("Best"), "worst_ms": h.get("Wrst"), "stdev_ms": h.get("StDev")}
+            for h in hubs], None
 
 
 class Pinger:
     """A long-running `ping` whose replies (and misses) are kept for window summaries."""
 
-    def __init__(self, target: str):
+    def __init__(self, target: str, interval: float = PING_INTERVAL_S):
         self.target = target
         self.lock = threading.Lock()
         self.replies: dict[int, list] = {}  # icmp_seq -> [unix time, rtt ms or None]
-        self.proc = subprocess.Popen(["ping", "-n", "-D", "-O", "-i", str(PING_INTERVAL_S), "-W", "1", target],
+        self.proc = subprocess.Popen(["ping", "-n", "-D", "-O", "-i", str(interval), "-W", "1", target],
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -1121,9 +1150,14 @@ class NetworkWatch:
         self.prev_time: float | None = None
         self.routes: dict | None = None
         self.peer: dict | None = None
-        self.last_peer = 0.0
         self.power_save: dict[str, bool | None] = {}
         self.last_power_save = 0.0
+        self.isp_hop: str | None = None
+        # When the stream server ignores pings: {"server", "hops"}, hops that answered mtr, nearest the server first.
+        # Some of those still drop echo requests (NVIDIA's do); they go in no_echo and are skipped from then on.
+        self.stream_edge: dict | None = None
+        self.no_echo: set[str] = set()
+        self.paths: list[dict] = []  # recent path_report events, for episode context
         self.gfn = GfnStats(log)
 
     def unavailable(self, sensor: str, detail: str) -> None:
@@ -1139,6 +1173,55 @@ class NetworkWatch:
             self.unavailable("iw", "iw is not installed; Wi-Fi link quality and events are not recorded")
         if not shutil.which("ping"):
             self.unavailable("ping", "ping is not installed; latency and loss are not recorded")
+        if shutil.which("mtr"):
+            threading.Thread(target=self.watch_paths, daemon=True).start()
+        else:
+            self.unavailable("mtr", "mtr is not installed; per-hop path reports and the ISP hop are not recorded")
+
+    def watch_paths(self) -> None:
+        # Pings say *whether* the network is bad; mtr says *where*: each report has loss and
+        # latency for every hop. A hop that loses packets while later hops don't is only
+        # rate-limiting replies to probes; real loss carries on to every hop after it.
+        gateway = None
+        last_anchor = 0.0
+        while not STOP:
+            now = time.time()
+            current = ((self.routes or {}).get("ipv4") or {}).get("gateway")
+            if current != gateway:
+                gateway, last_anchor, self.isp_hop = current, 0.0, None  # new network: re-learn the ISP hop
+            if gateway and now - last_anchor >= MTR_ANCHOR_SECONDS:
+                last_anchor = now
+                report = self.path_report("anchor", PATH_ANCHOR, MTR_ANCHOR_CYCLES)
+                if report:
+                    self.isp_hop = first_public_hop(report["hubs"])
+                continue
+            peer = (self.peer or {}).get("ip")
+            if gateway and peer:
+                self.path_report("stream", peer, MTR_STREAM_CYCLES)
+                continue
+            time.sleep(1.0)
+
+    def path_report(self, label: str, target: str, cycles: int) -> dict | None:
+        start = time.time()
+        hubs, error = mtr_report(target, cycles)
+        if hubs is None:
+            self.unavailable("mtr", error or "mtr failed")
+            time.sleep(10.0)
+            return None
+        end = time.time()
+        event = {"type": "path_report", "timestamp": now_iso(), "unix_time": end, "start_unix": round(start, 3),
+                 "label": label, "target": target, "cycles": cycles, "hubs": hubs}
+        with self.lock:
+            self.paths.append(event)
+            del self.paths[:-60]
+        self.log(event)
+        if label == "stream":
+            answering = [h["host"] for h in hubs if h.get("host") not in (None, "???") and (h.get("loss_pct") or 0) < 100]
+            last = hubs[-1] if hubs else {}
+            silent = last.get("host") in ("???", target) and (last.get("loss_pct") or 0) >= 100
+            hops = [h for h in reversed(answering) if h != target][:4]
+            self.stream_edge = {"server": target, "hops": hops} if silent and hops else None
+        return event
 
     def watch_wifi_events(self) -> None:
         # Scans, roams, and disconnects stall a stream for tens to hundreds of milliseconds.
@@ -1161,7 +1244,7 @@ class NetworkWatch:
             self.log({"type": "wifi_event", "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds"),
                       "unix_time": ts, "event": text})
 
-    def ensure_pinger(self, label: str, target: str | None) -> None:
+    def ensure_pinger(self, label: str, target: str | None, interval: float = PING_INTERVAL_S) -> None:
         current = self.pingers.get(label)
         if current is not None and (current.target != target or not current.alive()):
             current.stop()
@@ -1169,7 +1252,7 @@ class NetworkWatch:
             current = None
         if target and current is None and shutil.which("ping"):
             try:
-                self.pingers[label] = Pinger(target)
+                self.pingers[label] = Pinger(target, interval)
             except OSError as exc:
                 self.unavailable("ping", str(exc))
 
@@ -1186,15 +1269,29 @@ class NetworkWatch:
             self.log({"type": "network_route_change", "timestamp": now_iso(), "before": self.routes, "after": routes})
         self.routes = routes
         main = routes.get("ipv4") or routes.get("ipv6") or {}
-        self.ensure_pinger("gateway", (routes.get("ipv4") or {}).get("gateway"))
+        gateway = (routes.get("ipv4") or {}).get("gateway")
+        self.ensure_pinger("gateway", gateway)
+        self.ensure_pinger("isp", self.isp_hop if gateway else None, PING_BACKGROUND_INTERVAL_S)
+        self.ensure_pinger("anchor", PATH_ANCHOR if gateway else None, PING_BACKGROUND_INTERVAL_S)
 
-        if now - self.last_peer >= STREAM_PEER_SECONDS:
-            peer = stream_peer()
-            if peer != self.peer:
-                self.log({"type": "stream_peer_change", "timestamp": now_iso(), "before": self.peer, "after": peer})
-            self.peer = peer
-            self.ensure_pinger("stream", (peer or {}).get("ip"))
-            self.last_peer = now
+        peer = self.gfn.peer(now)
+        if peer != self.peer:
+            self.log({"type": "stream_peer_change", "timestamp": now_iso(), "before": self.peer, "after": peer})
+        self.peer = peer
+        # Stream servers often ignore pings; then ping the last hop that answers (the server's edge router).
+        edge = self.stream_edge if peer and (self.stream_edge or {}).get("server") == peer["ip"] else None
+        hops = [h for h in (edge["hops"] if edge else []) if h not in self.no_echo]
+        current = self.pingers.get("stream")
+        if current and peer and current.target in hops:
+            target = current.target  # keep a hop that works even if a later report lists a nearer one
+        else:
+            target = hops[0] if hops else (peer or {}).get("ip")
+        self.ensure_pinger("stream", target)
+        pinger = self.pingers.get("stream")
+        if pinger and hops and target != peer["ip"]:
+            recent = pinger.window(now - 5, now) or {}
+            if recent.get("sent", 0) >= 15 and recent.get("lost") == recent.get("sent"):
+                self.no_echo.add(target)  # this hop drops echo requests too; the next sample tries the one before it
 
         counters = net_counters()
         udp = udp_counters()
@@ -1243,9 +1340,11 @@ class NetworkWatch:
         """Network context for a stutter episode."""
         with self.lock:
             events = [{"unix_time": ts, "event": text} for ts, text in self.wifi_events if start - 2 <= ts <= end + 1]
+            paths = [p for p in self.paths if p["start_unix"] <= end + 2 and p["unix_time"] >= start - 2]
         return {
             "route_kind": ((self.routes or {}).get("ipv4") or (self.routes or {}).get("ipv6") or {}).get("kind"),
             "ping": {label: p.window(start - 2, end + 1) for label, p in self.pingers.items()},
+            "paths": paths[-4:],
             "wifi_events": events[:20],
             "stream_peer": self.peer,
             "gfn": self.gfn.window(start, end),
@@ -1254,11 +1353,15 @@ class NetworkWatch:
 
 GFN_LOG = HOME / ".var/app/com.nvidia.geforcenow/.local/state/NVIDIA/GeForceNOW/geronimo.log"
 GFN_TIME = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3})\]")  # UTC
+GFN_SERVER = re.compile(r"server transport: \[?([0-9A-Fa-f.:]+?)\]?:(\d+)\s*$")
 GFN_NUMBERS = re.compile(r"([A-Za-z][A-Za-z()%-]*)\s*:\s*(-?\d+(?:\.\d+)?)")
 
 
 def gfn_line_event(line: str) -> tuple[str, dict] | None:
     """Turns one geronimo.log line into (kind, fields), for the stream statistics worth keeping."""
+    m = GFN_SERVER.search(line)
+    if m:  # the stream server; GFN's media sockets aren't connected, so `ss` can't show it
+        return "server", {"ip": m.group(1), "port": int(m.group(2))}
     if "FrameStats::" in line:
         return "frame_stats", {k.replace("(kbps)", "_kbps").replace("(%)", "_pct"): float(v)
                                for k, v in GFN_NUMBERS.findall(line.split("FrameStats::", 1)[1])}
@@ -1288,6 +1391,8 @@ class GfnStats:
         self.recent: list[dict] = []
         self.qos_drops = 0
         self.focus: tuple | None = None
+        self.server = gfn_last_server()  # in case the recorder starts mid-stream
+        self.last_active = 0.0
 
     def start(self) -> None:
         threading.Thread(target=self.follow, daemon=True).start()
@@ -1325,6 +1430,11 @@ class GfnStats:
         if kind == "qos_drop":
             self.qos_drops += 1
             return
+        if kind in ("frame_stats", "quality"):
+            self.last_active = time.time()
+        if kind == "server":
+            with self.lock:
+                self.server = fields
         if kind == "focus":
             if (fields["has_focus"], fields["fullscreen"]) == self.focus:
                 return  # GFN repeats this line on every cursor update
@@ -1340,9 +1450,31 @@ class GfnStats:
             del self.recent[:-400]
         self.log(event)
 
+    def peer(self, now: float) -> dict | None:
+        """The stream server while a stream is running."""
+        with self.lock:
+            if self.server and now - self.last_active <= GFN_ACTIVE_SECONDS:
+                return {"app": "GeForceNOW", **self.server}
+        return None
+
     def window(self, start: float, end: float) -> list:
         with self.lock:
             return [e for e in self.recent if start - 3 <= e["unix_time"] <= end + 3 and e["kind"] != "frame_stats"][:20]
+
+
+def gfn_last_server() -> dict | None:
+    """The last stream server GFN logged (from the log's tail), if any."""
+    try:
+        with GFN_LOG.open("rb") as fh:
+            fh.seek(max(0, GFN_LOG.stat().st_size - 4 * 1024 * 1024))
+            tail = fh.read().decode(errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        m = GFN_SERVER.search(line)
+        if m:
+            return {"ip": m.group(1), "port": int(m.group(2))}
+    return None
 
 
 def network_snapshot() -> dict:
@@ -1356,7 +1488,13 @@ def network_snapshot() -> dict:
                 station["power_save"] = wifi_power_save(name)
                 wifi[name] = station
     main = routes.get("ipv4") or routes.get("ipv6") or {}
-    return {"default_route": routes, "route_kind": main.get("kind"), "wifi": wifi, "stream_peer": stream_peer()}
+    try:
+        streaming = time.time() - GFN_LOG.stat().st_mtime <= GFN_ACTIVE_SECONDS
+    except OSError:
+        streaming = False
+    server = gfn_last_server() if streaming else None
+    return {"default_route": routes, "route_kind": main.get("kind"), "wifi": wifi,
+            "stream_peer": {"app": "GeForceNOW", **server} if server else None}
 
 
 def sample(prev_disks: dict | None, prev_stat: dict | None, prev_time: float | None, prev_proc: dict | None, prev_vm: dict | None, prev_power: dict | None, prev_wallpaper: dict | None, now: float, gpu: dict | None, monitor: dict | None, btrfs: dict | None, layout: dict | None = None, gaming: bool = False) -> tuple[dict, dict, dict, dict, dict, dict, dict]:
@@ -1513,8 +1651,7 @@ class Detector:
     * When the game exits, the worst detections are reviewed one notification at a time.
     """
 
-    def __init__(self, events_path: Path, net: NetworkWatch | None = None):
-        self.events_path = events_path
+    def __init__(self, net: NetworkWatch | None = None):
         self.net = net
         self.lock = threading.Lock()
         self.triggers: dict[str, PsiTrigger] = {}
@@ -1526,7 +1663,7 @@ class Detector:
         self.seq = 0
 
     def log(self, obj: dict) -> None:
-        append_json(self.events_path, obj)
+        log_event(obj)
 
     def next_id(self, prefix: str) -> str:
         with self.lock:
@@ -1535,13 +1672,6 @@ class Detector:
 
     def start(self) -> None:
         FRAMETIMES.mkdir(parents=True, exist_ok=True)
-        cutoff = time.time() - FRAMETIME_KEEP_DAYS * 86400
-        for f in (f for d in FRAME_DIRS for f in d.glob("*.csv")):
-            try:
-                if f.stat().st_mtime < cutoff:
-                    f.unlink()
-            except OSError:
-                pass
         for target in (self.psi_loop, self.frame_loop):
             threading.Thread(target=self.guard, args=(target,), daemon=True).start()
 
@@ -1878,9 +2008,7 @@ def review_command() -> int:
     except (OSError, json.JSONDecodeError):
         print("Nothing waiting for review.")
         return 0
-    path = session_dir()
-    log = (lambda obj: append_json(path / "events.jsonl", obj)) if path else (lambda obj: None)
-    review_items(pending.get("items", []), pending.get("minutes", 0), log, intro_timeout=120)
+    review_items(pending.get("items", []), pending.get("minutes", 0), log_event, intro_timeout=120)
     return 0
 
 
@@ -1901,44 +2029,35 @@ def signal_handler(_signum, _frame):
 
 def run_recorder() -> int:
     STATE.mkdir(parents=True, exist_ok=True)
+    ROLLING.mkdir(parents=True, exist_ok=True)
     with LOCK.open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("stutter-watch is already running", file=sys.stderr)
             return 1
-        path = session_dir()
-        if path is None:
-            path = start_session()
-        manifest = load_manifest(path)
-        if manifest.get("status") == "complete":
-            return 0
-        if not manifest:
-            print(f"Invalid session manifest at {path}", file=sys.stderr)
-            return 1
-        if time.time() >= manifest.get("deadline_unix", 0):
-            manifest.update({"status": "complete", "finished_at": now_iso(), "finish_reason": "seven-day deadline reached"})
-            save_manifest(path, manifest)
-            append_json(path / "events.jsonl", {"type": "session_completed", "timestamp": now_iso(), "reason": "seven-day deadline reached"})
-            return 0
 
-        events_path = path / "events.jsonl"
-        samples_path = path / "samples.jsonl"
-        if not (path / "inventory.json").exists():
-            inv = inventory()
-            tmp = path / "inventory.json.tmp"
-            tmp.write_text(json.dumps(inv, indent=2, ensure_ascii=False) + "\n")
-            tmp.replace(path / "inventory.json")
-            append_json(events_path, {"type": "inventory_captured", "timestamp": now_iso()})
-        else:
-            inv = json.loads((path / "inventory.json").read_text())
-
+        inv = inventory()
+        tmp = ROLLING / "inventory.json.tmp"
+        tmp.write_text(json.dumps(inv, indent=2, ensure_ascii=False) + "\n")
+        tmp.replace(ROLLING / "inventory.json")
         boot_id = read_text("/proc/sys/kernel/random/boot_id")
-        append_json(events_path, {"type": "recorder_started", "timestamp": now_iso(), "boot_id": boot_id, "resumed": bool(manifest.get("last_recorder_start"))})
-        manifest["last_recorder_start"] = now_iso()
-        manifest["status"] = "recording"
-        save_manifest(path, manifest)
-        print(f"Recording to {path} (5-second samples; seven-day session)", flush=True)
+        log_event({"type": "recorder_started", "timestamp": now_iso(), "boot_id": boot_id, "retention_hours": RETENTION_HOURS,
+                   "sample_interval_seconds": SAMPLE_SECONDS})
+        removed = prune()
+        if removed:
+            log_event({"type": "pruned", "timestamp": now_iso(), "files": len(removed)})
+        print(f"Recording to {ROLLING} (5-second samples; rolling {RETENTION_HOURS}-hour window)", flush=True)
+
+        reported: set[str] = set()  # sensors already logged as unavailable during this run
+
+        def sensor_status(sensor: str, error: str | None, ok: bool) -> None:
+            if ok and sensor in reported:
+                reported.discard(sensor)
+                log_event({"type": "sensor_recovered", "sensor": sensor, "timestamp": now_iso()})
+            elif not ok and error and sensor not in reported:
+                reported.add(sensor)
+                log_event({"type": "sensor_unavailable", "sensor": sensor, "timestamp": now_iso(), "detail": error})
 
         previous_stat = None
         previous_proc = None
@@ -1955,28 +2074,28 @@ def run_recorder() -> int:
         journal_time = time.time() - 2
         variety_offset = None
         last_gpu = last_monitor = last_btrfs = last_usage = last_service = last_journal = 0.0
+        last_prune = time.monotonic()
         last_fsync = time.monotonic()
         previous_sample_time = None
         last_boot = boot_id
+        samples_path = segment("samples")
         sample_file = samples_path.open("a", encoding="utf-8", buffering=1024 * 1024)
 
-        # If resuming the same session, avoid fabricated rate deltas on first sample.
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
-        net = NetworkWatch(lambda obj: append_json(events_path, obj))
+        net = NetworkWatch(log_event)
         net.start()
-        Detector(events_path, net).start()
+        Detector(net).start()
         while not STOP:
             tick_start = time.monotonic()
             now = time.time()
-            if now >= manifest["deadline_unix"]:
-                manifest.update({"status": "complete", "finished_at": now_iso(), "finish_reason": "seven-day deadline reached"})
-                save_manifest(path, manifest)
-                append_json(events_path, {"type": "session_completed", "timestamp": now_iso(), "reason": "seven-day deadline reached"})
-                break
+            if segment("samples", now) != samples_path:
+                sample_file.close()
+                samples_path = segment("samples", now)
+                sample_file = samples_path.open("a", encoding="utf-8", buffering=1024 * 1024)
             current_boot = read_text("/proc/sys/kernel/random/boot_id")
             if current_boot != last_boot:
-                append_json(events_path, {"type": "boot_changed", "timestamp": now_iso(), "old_boot_id": last_boot, "new_boot_id": current_boot})
+                log_event({"type": "boot_changed", "timestamp": now_iso(), "old_boot_id": last_boot, "new_boot_id": current_boot})
                 last_boot = current_boot
                 previous_stat = previous_proc = previous_vm = previous_power = previous_disks = None
                 previous_sample_time = None
@@ -1985,34 +2104,22 @@ def run_recorder() -> int:
                 new_gpu, gpu_error = gpu_state()
                 if new_gpu is not None:
                     previous_gpu = new_gpu
-                    if manifest.pop("gpu_error_recorded", False):
-                        append_json(events_path, {"type": "sensor_recovered", "sensor": "gputop", "timestamp": now_iso()})
-                        save_manifest(path, manifest)
-                elif gpu_error and not manifest.get("gpu_error_recorded"):
-                    append_json(events_path, {"type": "sensor_unavailable", "sensor": "gputop", "timestamp": now_iso(), "detail": gpu_error})
-                    manifest["gpu_error_recorded"] = True
-                    save_manifest(path, manifest)
+                sensor_status("gputop", gpu_error, new_gpu is not None)
                 last_gpu = now
             if now - last_monitor >= 15:
                 new_monitors, monitor_error = hyprland_state()
                 if new_monitors is not None:
                     if previous_monitors is not None and monitor_configuration(new_monitors) != monitor_configuration(previous_monitors):
-                        append_json(events_path, {"type": "monitor_configuration_change", "timestamp": now_iso(), "before": previous_monitors, "after": new_monitors})
+                        log_event({"type": "monitor_configuration_change", "timestamp": now_iso(), "before": previous_monitors, "after": new_monitors})
                     previous_monitors = new_monitors
                     previous_layout = hyprland_layout()
-                    if manifest.pop("hyprctl_error_recorded", False):
-                        append_json(events_path, {"type": "sensor_recovered", "sensor": "hyprctl", "timestamp": now_iso()})
-                        save_manifest(path, manifest)
-                elif monitor_error and not manifest.get("hyprctl_error_recorded"):
-                    append_json(events_path, {"type": "sensor_unavailable", "sensor": "hyprctl", "timestamp": now_iso(), "detail": monitor_error})
-                    manifest["hyprctl_error_recorded"] = True
-                    save_manifest(path, manifest)
+                sensor_status("hyprctl", monitor_error, new_monitors is not None)
                 last_monitor = now
                 # Safety net: if a probe process died before restoring blur, restore it here.
-                restore_stale_probe(events_path)
+                restore_stale_probe()
             gaming = game_active()
             if previous_gaming is not None and gaming != previous_gaming:
-                append_json(events_path, {"type": "game_started" if gaming else "game_ended", "timestamp": now_iso()})
+                log_event({"type": "game_started" if gaming else "game_ended", "timestamp": now_iso()})
             previous_gaming = gaming
             if now - last_btrfs >= 60:
                 previous_btrfs = btrfs_stats()
@@ -2021,9 +2128,9 @@ def run_recorder() -> int:
             if now - last_service >= 300:
                 current_services = service_state()
                 if previous_services is not None and current_services != previous_services:
-                    append_json(events_path, {"type": "service_state_change", "timestamp": now_iso(), "before": previous_services, "after": current_services})
+                    log_event({"type": "service_state_change", "timestamp": now_iso(), "before": previous_services, "after": current_services})
                 elif previous_services is None:
-                    append_json(events_path, {"type": "service_state_snapshot", "timestamp": now_iso(), "state": current_services})
+                    log_event({"type": "service_state_snapshot", "timestamp": now_iso(), "state": current_services})
                 previous_services = current_services
                 last_service = now
 
@@ -2054,7 +2161,7 @@ def run_recorder() -> int:
                 net.unavailable("network", repr(exc)[:300])
             sample_file.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n")
             if row.get("wallpaper_changed"):
-                append_json(events_path, {"type": "wallpaper_changed", "timestamp": row["timestamp"], "wallpaper": current_wallpaper})
+                log_event({"type": "wallpaper_changed", "timestamp": row["timestamp"], "wallpaper": current_wallpaper})
             if previous_power is not None and current_power != previous_power:
                 # Ignore telemetry-only frequency/energy readings; keep actual
                 # governor, policy, power-profile, and scheduler changes.
@@ -2066,40 +2173,31 @@ def run_recorder() -> int:
                         policy.pop("cpuinfo_cur_freq", None)
                     return v
                 if control_state(current_power) != control_state(previous_power):
-                    append_json(events_path, {"type": "power_scheduler_state_change", "timestamp": row["timestamp"], "before": control_state(previous_power), "after": control_state(current_power)})
+                    log_event({"type": "power_scheduler_state_change", "timestamp": row["timestamp"], "before": control_state(previous_power), "after": control_state(current_power)})
             if now - last_usage >= 600:
                 usage = btrfs_usage()
                 if usage:
-                    append_json(events_path, {"type": "btrfs_usage_snapshot", "timestamp": now_iso(), "output": usage})
+                    log_event({"type": "btrfs_usage_snapshot", "timestamp": now_iso(), "output": usage})
                 last_usage = now
             if now - last_journal >= 30:
                 lines, error = kernel_events(journal_time)
                 journal_time = now
                 if lines:
-                    append_json(events_path, {"type": "kernel_log_events", "timestamp": now_iso(), "lines": lines})
-                if error and not manifest.get("journal_error_recorded"):
-                    append_json(events_path, {"type": "sensor_unavailable", "sensor": "kernel_journal", "timestamp": now_iso(), "detail": error})
-                    manifest["journal_error_recorded"] = True
-                    save_manifest(path, manifest)
+                    log_event({"type": "kernel_log_events", "timestamp": now_iso(), "lines": lines})
+                sensor_status("kernel_journal", error, error is None)
                 last_journal = now
             variety_offset, variety_lines = variety_log_events(variety_offset)
             if variety_lines:
-                append_json(events_path, {"type": "variety_log_events", "timestamp": now_iso(), "lines": variety_lines})
+                log_event({"type": "variety_log_events", "timestamp": now_iso(), "lines": variety_lines})
 
             previous_stat = current_stat
             previous_proc = current_proc
             previous_vm = current_vm
             previous_power = current_power
             previous_wallpaper = current_wallpaper
-            previous_stat = current_stat
             previous_disks = disk_ref["diskstats"]
             previous_sample_time = now
 
-            if samples_path.stat().st_size >= MAX_LOG_BYTES:
-                manifest.update({"status": "stopped", "finished_at": now_iso(), "finish_reason": "2 GiB sample log safety limit reached"})
-                save_manifest(path, manifest)
-                append_json(events_path, {"type": "recorder_stopped", "timestamp": now_iso(), "reason": manifest["finish_reason"]})
-                break
             if time.monotonic() - last_fsync >= 60:
                 try:
                     sample_file.flush()
@@ -2107,14 +2205,15 @@ def run_recorder() -> int:
                 except OSError:
                     pass
                 last_fsync = time.monotonic()
+            if time.monotonic() - last_prune >= PRUNE_SECONDS:
+                sample_file.flush()
+                prune(now)
+                last_prune = time.monotonic()
             remaining = SAMPLE_SECONDS - (time.monotonic() - tick_start)
             if remaining > 0:
                 time.sleep(remaining)
 
-        if STOP and manifest.get("status") == "recording":
-            manifest.update({"status": "paused", "paused_at": now_iso(), "pause_reason": "service stopped or user requested stop"})
-            save_manifest(path, manifest)
-            append_json(events_path, {"type": "recorder_paused", "timestamp": now_iso()})
+        log_event({"type": "recorder_stopped", "timestamp": now_iso(), "reason": "service stopped or user requested stop"})
         net.stop()
         sample_file.flush()
         sample_file.close()
@@ -2122,13 +2221,24 @@ def run_recorder() -> int:
 
 
 def status() -> int:
-    path = session_dir()
-    if not path:
-        print("No active stutter-watch session. Start the user service to create one.")
-        return 1
-    manifest = load_manifest(path)
-    print(json.dumps({"session_dir": str(path), "manifest": manifest}, indent=2))
-    return 0
+    segs = segments()
+    running = recorder_running()
+    info = {
+        "recording": running,
+        "directory": str(ROLLING),
+        "retention_hours": RETENTION_HOURS,
+        "segments": len(segs),
+        "bytes": sum(p.stat().st_size for _, p in segs if p.exists()),
+    }
+    samples = [p for _, p in segs if p.name.startswith("samples-")]
+    if samples:
+        local = lambda ts: datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")  # noqa: E731
+        info["window_start"] = local(segs[0][0])
+        info["last_write"] = local(samples[-1].stat().st_mtime)
+    print(json.dumps(info, indent=2))
+    if not running:
+        print("Not recording. Start it with: systemctl --user start stutter-watch.service", file=sys.stderr)
+    return 0 if running else 1
 
 
 def notify(summary: str, body: str = "", urgency: str = "low") -> None:
@@ -2170,23 +2280,17 @@ def diagnostics() -> dict:
 
 
 def mark(text: str) -> int:
-    path = session_dir()
-    if not path:
-        print("No active session; start stutter-watch first.", file=sys.stderr)
-        notify("stutter-watch: no active session", "Mark not recorded.", "normal")
-        return 1
-    manifest = load_manifest(path)
-    if manifest.get("status") == "complete":
-        print("The current seven-day session is complete.", file=sys.stderr)
-        notify("stutter-watch: session complete", "Run 'stutter-watch new-session' to record again.", "normal")
-        return 1
     text = " ".join(text.split())[:300]
     stamp, unix = now_iso(), time.time()  # timestamp of the keypress, before the 1 s measurement
     diag = diagnostics()
-    append_json(path / "events.jsonl", {"type": "user_mark", "timestamp": stamp, "unix_time": unix, "text": text or "stutter noticed", "diagnostics": diag})
+    target = segment("events", unix)
+    append_json(target, {"type": "user_mark", "timestamp": stamp, "unix_time": unix, "text": text or "stutter noticed", "diagnostics": diag})
     frag = (diag.get("buddyinfo") or {}).get("normal_free_mib_order_ge_9")
-    notify("Stutter marked", f"Saved diagnostics. ≥2 MiB free blocks: {frag} MiB" + ("  (blur probe active)" if diag.get("probe_active") else ""))
-    print(f"Recorded mark with diagnostics in {path / 'events.jsonl'}")
+    if recorder_running():
+        notify("Stutter marked", f"Saved diagnostics. ≥2 MiB free blocks: {frag} MiB" + ("  (blur probe active)" if diag.get("probe_active") else ""))
+    else:
+        notify("Stutter marked, but not recording", "Diagnostics saved; start stutter-watch.service for the surrounding samples.", "normal")
+    print(f"Recorded mark with diagnostics in {target}")
     return 0
 
 
@@ -2195,13 +2299,7 @@ def set_blur(enabled: bool) -> bool:
     return rc == 0 and out.strip() == "ok"
 
 
-def log_event(obj: dict) -> None:
-    path = session_dir()
-    if path:
-        append_json(path / "events.jsonl", obj)
-
-
-def restore_stale_probe(events_path: Path | None = None) -> None:
+def restore_stale_probe() -> None:
     try:
         state = json.loads(PROBE_FILE.read_text())
     except (OSError, json.JSONDecodeError):
@@ -2210,8 +2308,7 @@ def restore_stale_probe(events_path: Path | None = None) -> None:
         return
     if set_blur(True):
         PROBE_FILE.unlink(missing_ok=True)
-        obj = {"type": "probe_ended", "timestamp": now_iso(), "variable": "blur", "reason": "restored by recorder (probe process did not finish)"}
-        append_json(events_path, obj) if events_path else log_event(obj)
+        log_event({"type": "probe_ended", "timestamp": now_iso(), "variable": "blur", "reason": "restored by recorder (probe process did not finish)"})
 
 
 def probe() -> int:
@@ -2254,36 +2351,25 @@ def probe() -> int:
     return 0
 
 
-def new_session() -> int:
-    STATE.mkdir(parents=True, exist_ok=True)
-    service = shutil.which("systemctl")
-    if service:
-        command([service, "--user", "stop", "stutter-watch.service"], 10)
-    path = start_session()
-    print(f"Created new seven-day session: {path}")
-    if service:
-        rc, out, err = command([service, "--user", "start", "stutter-watch.service"], 10)
-        if rc != 0:
-            print(err or out or "Could not start the user service", file=sys.stderr)
-            return 1
-    return 0
-
-
-def bundle() -> int:
-    path = session_dir()
-    if not path:
-        print("No capture session found.", file=sys.stderr)
+def bundle(hours: float | None) -> int:
+    """Snapshot the rolling window (or its last `hours`) into a .tar.gz that isn't pruned."""
+    cutoff = time.time() - hours * 3600 if hours else 0
+    chosen = [p for start, p in segments() if start + 3600 > cutoff]
+    if not chosen:
+        print("Nothing recorded in that window.", file=sys.stderr)
         return 1
-    manifest = load_manifest(path)
-    if manifest.get("status") == "recording":
-        print("Stop the recorder first so the bundle is consistent: systemctl --user stop stutter-watch.service", file=sys.stderr)
-        return 1
-    target = SESSIONS / f"{path.name}.tar.gz"
+    BUNDLES.mkdir(parents=True, exist_ok=True)
+    base = name = f"stutter-watch-{datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}"
+    n = 1
+    while (BUNDLES / f"{name}.tar.gz").exists():
+        n += 1
+        name = f"{base}-{n}"
+    target = BUNDLES / f"{name}.tar.gz"
+    extras = [ROLLING / "inventory.json", NOTES, HOME / ".local/share/doc/stutter-watch/README.md"]
     try:
         with tarfile.open(target, "w:gz", compresslevel=6) as archive:
-            archive.add(path, arcname=path.name)
-            if NOTES.is_file():
-                archive.add(NOTES, arcname=f"{path.name}/NOTES.md")
+            for path in chosen + [p for p in extras if p.is_file()]:
+                archive.add(path, arcname=f"{name}/{path.name}")
     except (OSError, tarfile.TarError) as exc:
         print(f"Could not create bundle: {exc}", file=sys.stderr)
         return 1
@@ -2292,18 +2378,18 @@ def bundle() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Record low-overhead system telemetry for a seven-day stutter investigation.")
+    parser = argparse.ArgumentParser(description=f"Record low-overhead system and network telemetry in a rolling {RETENTION_HOURS}-hour window.")
     sub = parser.add_subparsers(dest="action")
     sub.add_parser("run", help=argparse.SUPPRESS)
-    sub.add_parser("status", help="Show the current capture session")
+    sub.add_parser("status", help="Show whether it's recording and what the window holds")
     p_mark = sub.add_parser("mark", help="Record the time you notice a stutter")
     p_mark.add_argument("text", nargs="*", help="Optional short note (avoid private content)")
     sub.add_parser("probe", help="Disable Hyprland blur for 2 minutes (run again to cancel)")
     sub.add_parser("review", help="Review suspected stutters from the last game session")
     p_prompts = sub.add_parser("prompts", help="Turn detector pop-ups on/off (detections are always logged)")
     p_prompts.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
-    sub.add_parser("new-session", help="Start a fresh seven-day session")
-    sub.add_parser("bundle", help="Compress a stopped or completed capture for analysis")
+    p_bundle = sub.add_parser("bundle", help="Save a .tar.gz of the window for analysis (kept until you delete it)")
+    p_bundle.add_argument("--hours", type=float, help="Only the last N hours (default: the whole window)")
     args = parser.parse_args()
     action = args.action or "run"
     if action == "run":
@@ -2318,10 +2404,8 @@ def main() -> int:
         return review_command()
     if action == "prompts":
         return prompts_command(args.state)
-    if action == "new-session":
-        return new_session()
     if action == "bundle":
-        return bundle()
+        return bundle(args.hours)
     return 2
 
 
