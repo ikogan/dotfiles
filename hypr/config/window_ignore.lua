@@ -122,6 +122,26 @@ local function fullscreen_mode(w)
     return nil
 end
 
+-- Focuses a restored window. While it was no_focus the pointer never entered
+-- it, and a game grabs the pointer as soon as it gets keyboard focus; unless the
+-- mouse happens to move in between, the game's blank cursor is dropped and the
+-- desktop cursor stays drawn over it. A 1 px move and back makes Hyprland
+-- re-check the pointer target before that grab. The cursor is already over the
+-- window, so the usual warp to its centre is skipped.
+local function focus_without_warp(addr_str)
+    local cursor = hl.get_cursor_pos()
+    if cursor then
+        local x, y = math.floor(cursor.x), math.floor(cursor.y)
+        hl.dispatch(hl.dsp.cursor.move({ x = x + 1, y = y }))
+        hl.dispatch(hl.dsp.cursor.move({ x = x, y = y }))
+    end
+    hl.config({ cursor = { no_warps = true } })
+    hl.dispatch(hl.dsp.focus({ window = addr_str }))
+    hl.timer(function()
+        hl.config({ cursor = { no_warps = false } })
+    end, { timeout = 100, type = "oneshot" })
+end
+
 local function get_monitor_bounds()
     local ok, mon = pcall(hl.get_monitor_at_cursor)
     if not ok or not mon then
@@ -278,7 +298,7 @@ function M.toggle()
                 hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted", window = addr_str }))
                 hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted-fullscreen", window = addr_str }))
                 hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted-maximized", window = addr_str }))
-                hl.dispatch(hl.dsp.focus({ window = addr_str }))
+                focus_without_warp(addr_str)
                 if restore_mode then
                     hl.dispatch(hl.dsp.window.fullscreen({ mode = restore_mode, action = "set" }))
                 end
@@ -330,7 +350,7 @@ function M.toggle()
         else
             hl.dispatch(hl.dsp.window.set_prop({ window = addr_str, prop = "no_focus", value = "0" }))
             hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted", window = addr_str }))
-            hl.dispatch(hl.dsp.focus({ window = addr_str }))
+            focus_without_warp(addr_str)
         end
     end
 end
