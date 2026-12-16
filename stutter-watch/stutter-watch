@@ -65,11 +65,11 @@ PSI_GLOBAL_MEM_US = 150_000   # whole system waiting on memory
 PSI_GAME_MEM_US = 100_000     # Steam's cgroup (games launched from Steam live here)
 PSI_GAME_CPU_US = 300_000
 # Frame-time episodes (MangoHud log, every frame):
-HITCH_MIN_MS = 25.0           # a frame must take at least this long to count as a hitch...
-HITCH_FACTOR = 2.0            # ...and be this many times slower than the recent median
+HITCH_MIN_MS = 80.0           # a hitch is a frame you can see: ~5 frames at 60 fps, ~10 at 120...
+HITCH_MAX_MS = 60_000.0       # ...but shorter than a minute; longer is a pause (menus, minimized, loading)
+HITCH_FACTOR = 2.0            # ...and at least this many times slower than the recent median
 EPISODE_GAP_S = 3.0           # hitches closer together than this belong to one episode
-EPISODE_MIN_HITCHES = 4       # report an episode with >= this many hitches...
-EPISODE_BIG_HITCH_MS = 100.0  # ...or any single frame at least this slow
+GFN_FOCUS_GRACE_S = 3.0       # GFN's window redraws slowly right after gaining or losing focus
 LOG_WARMUP_S = 20.0           # ignore the first seconds of a log (loading, shader compile)
 DESKTOP_PROMPT_COOLDOWN_S = 15 * 60
 REVIEW_MAX_ITEMS = 5
@@ -1399,6 +1399,7 @@ class GfnStats:
         self.server = gfn_last_server()  # in case the recorder starts mid-stream
         self.game = gfn_game_at(time.time())
         self.last_active = 0.0
+        self.last_focus_change = 0.0
 
     def start(self) -> None:
         threading.Thread(target=self.follow, args=(GFN_LOG, self.handle), daemon=True).start()
@@ -1456,6 +1457,9 @@ class GfnStats:
             if (fields["has_focus"], fields["fullscreen"]) == self.focus:
                 return  # GFN repeats this line on every cursor update
             self.focus = (fields["has_focus"], fields["fullscreen"])
+            self.last_focus_change = time.time()
+        if kind == "stream_end":
+            self.last_active = 0.0
         ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() + int(m.group(2)) / 1000
         if kind == "frame_stats":
             fields["qos_dropped_frames"] = self.qos_drops
@@ -1476,6 +1480,11 @@ class GfnStats:
             if self.server and now - self.last_active <= GFN_ACTIVE_SECONDS:
                 return {"app": "GeForceNOW", "game": self.game, **self.server}
         return None
+
+    def measuring(self, now: float) -> bool:
+        """Whether GFN's frames are gameplay: a stream is running and the window isn't changing focus."""
+        with self.lock:
+            return now - self.last_active <= GFN_ACTIVE_SECONDS and now - self.last_focus_change >= GFN_FOCUS_GRACE_S
 
     def current_game(self, now: float) -> str | None:
         """The game being streamed, while a stream is running."""
@@ -1974,6 +1983,8 @@ class FrameEpisodes:
         done = None
         if self.ep and t - self.ep["last"] > EPISODE_GAP_S:
             done = self.close()
+        if ft >= HITCH_MAX_MS:
+            return done or self.close()  # a pause, not a hitch; it also ends any episode
         med = self.median
         if med is not None and ft >= HITCH_MIN_MS and ft >= HITCH_FACTOR * med:
             if self.ep is None:
@@ -1997,8 +2008,6 @@ class FrameEpisodes:
 
     def close(self) -> dict | None:
         ep, self.ep = self.ep, None
-        if not ep or (ep["hitches"] < EPISODE_MIN_HITCHES and ep["worst"] < EPISODE_BIG_HITCH_MS):
-            return None
         return ep
 
 
@@ -2020,9 +2029,11 @@ def _detector_frame_loop(self: Detector) -> None:
     log_start = None
     last_growth = time.time()
     exe = ""
+    gfn = None
     prev_elapsed = None
     started = time.time()
     skip_partial = False
+    positions: dict[Path, tuple[int, str, float | None]] = {}  # where a log that went quiet was left
 
     def finish(ep: dict | None) -> None:
         if not ep:
@@ -2059,12 +2070,17 @@ def _detector_frame_loop(self: Detector) -> None:
             current, fh, partial, episodes = newest, newest.open("r", errors="replace"), "", FrameEpisodes()
             prev_elapsed = None
             log_start = mangohud_log_start(newest) or now
-            if log_start < started - 15:
+            if newest in positions:
+                # The log went quiet and resumed: carry on where it stopped instead of re-reading it.
+                offset, partial, prev_elapsed = positions.pop(newest)
+                fh.seek(offset)
+            elif log_start < started - 15:
                 # Written before this recorder started: its history was already analyzed
                 # (or predates the recorder), so follow it from the end.
                 fh.seek(0, os.SEEK_END)
                 skip_partial = True
             exe = newest.name.rsplit("_", 2)[0][:60]
+            gfn = self.net.gfn if self.net is not None and exe.lower().startswith("geforcenow") else None
             self.frame_exe = exe
             last_growth = now
             with self.lock:
@@ -2095,10 +2111,14 @@ def _detector_frame_loop(self: Detector) -> None:
                     prev_elapsed = elapsed
                     if elapsed < LOG_WARMUP_S:
                         continue
+                    if gfn is not None and not gfn.measuring(now):
+                        finish(episodes.close())  # GFN menus, loading or a focus change, not gameplay
+                        continue
                     finish(episodes.feed(log_start + elapsed, ft))
             elif now - last_growth > 5:
                 finish(episodes.close())  # game ended or paused logging
                 if now - last_growth > 15:
+                    positions[current] = (fh.tell(), partial, prev_elapsed)
                     fh.close()
                     fh, current = None, None
                     self.frame_exe = None
@@ -2440,15 +2460,18 @@ def list_command(hours: float | None, game_filter: str | None) -> int:
 
     groups: dict[str, list[tuple[float, str]]] = {}
     bogus = 0
+    seen: set[tuple] = set()
     for e in events:
         kind = e.get("type")
         ts = e.get("start_unix") or e.get("unix_time")
         if not ts:
             continue
         if kind == "stutter_detected":
-            if e.get("worst_ms", 0) >= 600_000:
-                bogus += 1  # recorded before the frame-time fix: a frame "measured from boot"
+            key = (round(ts, 1), e.get("worst_ms"))
+            if not HITCH_MIN_MS <= e.get("worst_ms", 0) < HITCH_MAX_MS or key in seen:
+                bogus += 1  # recorded under an older hitch definition, or logged twice by an older recorder
                 continue
+            seen.add(key)
             text = f"stutter  {e.get('duration_s', 0):6.1f} s  worst {e.get('worst_ms', 0):6.0f} ms  {e.get('hitches', 0):3d} hitches"
         elif kind == "stall_episode" and (e.get("gaming") or e.get("game")):
             text = f"stall    {e.get('duration_s', 0):6.1f} s  {', '.join(sorted(e.get('sources', {})))}"
@@ -2460,6 +2483,9 @@ def list_command(hours: float | None, game_filter: str | None) -> int:
         if answer:
             text += f"  [you said: {answer}]"
         game = game_of(e, ts)
+        if kind == "stutter_detected" and game.lower().startswith("geforcenow"):
+            bogus += 1  # GFN frames outside a stream: menus and launch screens
+            continue
         if game_filter and game_filter.lower() not in game.lower():
             continue
         groups.setdefault(game, []).append((ts, text))
@@ -2473,7 +2499,8 @@ def list_command(hours: float | None, game_filter: str | None) -> int:
             print(f"  {datetime.fromtimestamp(ts).strftime('%m-%d %H:%M:%S')}  {text}")
         print()
     if bogus:
-        print(f"Skipped {bogus} stutter detection{'s' if bogus != 1 else ''} with an impossible frame time (recorded before the fix).")
+        print(f"Skipped {bogus} older stutter detection{'s' if bogus != 1 else ''} that don't fit the current hitch definition "
+              f"({HITCH_MIN_MS:.0f} ms to {HITCH_MAX_MS / 1000:.0f} s), happened outside a GeForce NOW stream, or were logged twice.")
     return 0
 
 
