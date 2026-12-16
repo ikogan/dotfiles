@@ -12,6 +12,10 @@ items off as they're verified, and add new work or decisions as they come up.
 - `install.sh` always replaces `~/.vim` and `~/.config/nvim`.
 - Indentation: 4 spaces globally. YAML and Helm use 2. Makefiles and Go keep
   tabs. A project's `.editorconfig` always overrides these defaults.
+- Line-length ruler: in the first column past `.editorconfig`'s
+  `max_line_length` (none when it's `off`), otherwise past 120, in every file
+  type. Neovim's own `.editorconfig` support supplies the value;
+  editorconfig-vim's indicator is off so only one place sets the ruler.
 - `rg` and `fzf` are system packages. `install.sh` warns when they're missing; it
   doesn't install them.
 - No language servers. Diagnostics come from `nvim-lint` running installed linters on open, save, and leaving insert mode. Formatting comes from `conform.nvim`.
@@ -51,6 +55,7 @@ items off as they're verified, and add new work or decisions as they come up.
 - [x] Closing buffers: mini.bufremove for `,c`, the bufferline `x`, and right-click. The window stays open and shows another buffer, so the file tree never takes focus. Unsaved buffers ask before closing (bufferline's default was `bdelete!`, which discarded them).
 - [x] Refresh: `,R` runs `checktime` and refreshes gitsigns, neo-tree, and diffview. neo-tree uses the libuv file watcher, so files added or deleted outside Neovim show up on their own.
 - [x] EditorConfig: editorconfig-vim
+- [x] Line-length ruler at `max_line_length` + 1 from `.editorconfig`, else 121; none for `off` and in special buffers (tree, help, terminal). Replaces the Python-only ruler at 79. Checked headless with a limit of 100, no `.editorconfig`, `off`, and buffer switches in one window.
 - [x] Sessions: persistence.nvim, restores the project session when started with no arguments
 - [x] Copilot ghost text: copilot.lua, loaded on `BufReadPost`/`BufNewFile` and enabled for every file type (including YAML, Markdown and git commits, which copilot.lua disables by default). `Tab` accepts (or inserts a tab when there's no suggestion). `Alt-]`/`Alt-[` cycle; `Ctrl-]` dismisses.
 - [x] Completion menu: blink.cmp (path, snippets, buffer)

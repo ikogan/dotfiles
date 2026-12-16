@@ -53,8 +53,31 @@ vim.api.nvim_create_autocmd("FileType", {
             vim.bo[ev.buf].tabstop = 2
             vim.bo[ev.buf].softtabstop = 2
             vim.bo[ev.buf].shiftwidth = 2
-        elseif ft == "python" then
-            vim.wo.colorcolumn = "79"
+        end
+    end,
+})
+
+-- Ruler in the first column past the line limit: .editorconfig's
+-- max_line_length (none when it's "off"), otherwise 120.
+local DEFAULT_LINE_LENGTH = 120
+
+local function ruler(buf)
+    if vim.bo[buf].buftype ~= "" then
+        return ""
+    end
+    local limit = (vim.b[buf].editorconfig or {}).max_line_length
+    if limit == "off" then
+        return ""
+    end
+    return tostring((tonumber(limit) or DEFAULT_LINE_LENGTH) + 1)
+end
+
+vim.api.nvim_create_autocmd({ "BufWinEnter", "FileType", "TermOpen" }, {
+    group = group,
+    callback = function(ev)
+        local value = ruler(ev.buf)
+        for _, win in ipairs(vim.fn.win_findbuf(ev.buf)) do
+            vim.wo[win][0].colorcolumn = value
         end
     end,
 })
