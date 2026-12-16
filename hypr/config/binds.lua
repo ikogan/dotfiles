@@ -104,11 +104,13 @@ hl.bind(mainMod .. " + code:49",    hl.dsp.exec_cmd(dropkitty .. " toggle"))
 -- if it's already focused. Hidden in the tray, its window is unmapped, so run
 -- it again to bring the window back.
 hl.bind(mainMod .. " + K", function()
-    local window = nil
+    -- The main window's title is "KeePassXC" or "<database name> - KeePassXC";
+    -- dialogs share the suffix, so take the largest match.
+    local window, area = nil, 0
     for _, w in ipairs(hl.get_windows({ class = "org.keepassxc.KeePassXC" })) do
-        if w.mapped and (w.title == "KeePassXC" or w.title:find("%.kdbx.* %- KeePassXC$")) then
-            window = w
-            break
+        local size = w.size.x * w.size.y
+        if w.mapped and (w.title == "KeePassXC" or w.title:find(" %- KeePassXC$")) and size > area then
+            window, area = w, size
         end
     end
     if window == nil then
