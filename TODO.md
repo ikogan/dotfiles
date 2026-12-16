@@ -30,6 +30,12 @@ items off as they're verified, and add new work or decisions as they come up.
 - Markdown and Mermaid preview opens in the browser (live-preview.nvim), not
   inside the terminal. CLI viewers like glow don't render Mermaid, and terminal
   images through tmux (snacks.nvim plus `mmdc`) are fragile and need Chromium.
+- The preview uses Mermaid 12.4.1 instead of live-preview.nvim's bundled 11.3,
+  which can't parse architecture labels with quotes, dots or line breaks, or
+  `align`. The pinned file is downloaded once (checksum checked) to
+  `~/.local/share/nvim/live-preview-mermaid/` and served in place of the bundled
+  one, so the plugin's git checkout stays clean. Once the plugin bundles 12.4.1
+  or newer, loading it raises an error saying to delete the override.
 
 ## Neovim
 
@@ -63,6 +69,7 @@ items off as they're verified, and add new work or decisions as they come up.
 - [x] No LSP: language servers were dropped (pyright, bashls, yamlls, helm_ls, lua_ls, ruff server). They need project environments that containers don't have.
 - [x] Treesitter (main branch): bash, gotmpl, helm, jinja, jinja_inline, lua, python, yaml, plus markdown and vim for the editor itself
 - [x] Markdown preview: live-preview.nvim (`,mp` opens it in Zen for personal work, `,mw` in Edge (flatpak) for work, `,mq` stops it, `:LivePreview pick` via fzf-lua; plain `:LivePreview start` uses the last browser picked, or the system default). Renders Mermaid and KaTeX in the browser with sync scrolling. Pure Lua with bundled JS, so no Node build step. Loaded on its command and keys only.
+- [x] Mermaid 12.4.1 override for the preview (`lua/config/live_preview_mermaid.lua`). Checked headless: the preview server serves the pinned file (checksum matches), other plugin files are untouched, and a plugin bundling 12.4.1 raises the error.
 - [x] Formatting on save: conform.nvim (stylua, ruff_format, shfmt with 4 spaces, yamlfmt). `,cf` formats; `:FormatToggle` toggles save-formatting
 - [x] Filetype detection: `*.gotmpl`/`*.tmpl` as gotmpl, `*.j2`/`*.jinja` as jinja, Helm `templates/*.yaml|tpl` under a `Chart.yaml` project as helm
 - [x] Native mappings: `,h` `,v` splits; `C-hjkl` windows; `,z` `,q` `,x` `,w` `,c` buffers; `,e` open relative to current file; `,.` lcd; `,<space>` clear search; `,sh` terminal; visual `<`/`>`/`J`/`K`; W/Q abbreviations

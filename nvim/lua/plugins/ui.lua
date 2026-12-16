@@ -177,6 +177,7 @@ return {
         end,
         config = function()
             require("livepreview.config").set({ picker = "fzf-lua" })
+            require("config.live_preview_mermaid").setup()
         end,
     },
 }
