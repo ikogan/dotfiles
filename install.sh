@@ -835,10 +835,6 @@ info "Creating Python Virtual Environment..."
 if [[ -n "${HAVE_PYTHON_VENV}" ]]; then
     if ! python3 -m venv "${HOME}/.venv" >/dev/null 2>&1; then
         warn "⚠️  Failed to create Python virtual environment."
-    elif [[ -z "${IN_DEVCONTAINER}" ]]; then
-        info "Installing djlint into the Python virtual environment..."
-        "${HOME}/.venv/bin/pip" install --quiet --upgrade "djlint==1.49.2" \
-            || warn "⚠️  Failed to install djlint into ~/.venv."
     fi
 else
     warn "⚠️  Skipping Python virtual environment creation."
@@ -911,7 +907,7 @@ if [[ -z "${IN_DEVCONTAINER}" ]]; then
         warn "⚠️  nvim is not installed. Install Neovim 0.11 or newer for the Neovim config."
     fi
 
-    for TOOL in rg fzf node tree-sitter stylua shfmt yamlfmt ruff djlint shellcheck; do
+    for TOOL in rg fzf node tree-sitter stylua shfmt yamlfmt ruff shellcheck; do
         if ! has_cmd "${TOOL}"; then
             warn "⚠️  ${TOOL} is not on PATH. Neovim needs it for search, formatting, parsing, or linting; install it with your package manager."
         fi

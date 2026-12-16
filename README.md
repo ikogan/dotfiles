@@ -105,8 +105,7 @@ Neovim's file search and live grep need `rg` (ripgrep) and `fzf`. Copilot needs
 Node.js. Treesitter parsers are built with the `tree-sitter` CLI (v0.27.1,
 installed to `~/.local/bin` by `install.sh`) and a C compiler. `install.sh`
 warns about any of these, plus the formatters and linters (shellcheck, ruff,
-and others), that aren't on `PATH`. It installs djlint into `~/.venv`; the rest
-come from your package manager.
+and others), that aren't on `PATH`. They all come from your package manager.
 
 ### Neovim cheat sheet
 

@@ -58,7 +58,7 @@ items off as they're verified, and add new work or decisions as they come up.
 - [x] No LSP: language servers were dropped (pyright, bashls, yamlls, helm_ls, lua_ls, ruff server). They need project environments that containers don't have.
 - [x] Treesitter (main branch): bash, gotmpl, helm, jinja, jinja_inline, lua, python, yaml, plus markdown and vim for the editor itself
 - [x] Markdown preview: live-preview.nvim (`,mp` opens it in Zen for personal work, `,mw` in Edge (flatpak) for work, `,mq` stops it, `:LivePreview pick` via fzf-lua; plain `:LivePreview start` uses the last browser picked, or the system default). Renders Mermaid and KaTeX in the browser with sync scrolling. Pure Lua with bundled JS, so no Node build step. Loaded on its command and keys only.
-- [x] Formatting on save: conform.nvim (stylua, ruff_format, shfmt with 4 spaces, yamlfmt, djlint). `,cf` formats; `:FormatToggle` toggles save-formatting
+- [x] Formatting on save: conform.nvim (stylua, ruff_format, shfmt with 4 spaces, yamlfmt). `,cf` formats; `:FormatToggle` toggles save-formatting
 - [x] Filetype detection: `*.gotmpl`/`*.tmpl` as gotmpl, `*.j2`/`*.jinja` as jinja, Helm `templates/*.yaml|tpl` under a `Chart.yaml` project as helm
 - [x] Native mappings: `,h` `,v` splits; `C-hjkl` windows; `,z` `,q` `,x` `,w` `,c` buffers; `,e` open relative to current file; `,.` lcd; `,<space>` clear search; `,sh` terminal; visual `<`/`>`/`J`/`K`; W/Q abbreviations
 - [x] Removed the `,o` open-on-GitHub command (no longer wanted)
@@ -69,7 +69,7 @@ items off as they're verified, and add new work or decisions as they come up.
 
 - [ ] Generate `nvim/lazy-lock.json` by running `nvim` or `install.sh` once, then commit it
 - [ ] Confirm the treesitter parsers install (check `:checkhealth nvim-treesitter` and `helm` availability)
-- [x] Install djlint into `~/.venv` from `install.sh` (pinned to 1.49.2, on `PATH` via `shared-core.sh`)
+- [x] Removed djlint: it only formats HTML templates, and on save it re-indented Jinja templates of YAML and config files by `{% %}` nesting and broke them. Jinja files keep the `jinja` filetype for highlighting but have no formatter.
 - [x] Quiet plugin updates on the host: missing plugins install at the `lazy-lock.json` versions, and plugins update at most once a day, both in the background with no prompt or Lazy window. A notification lists the plugins that changed. The timestamp lives in `~/.local/state/nvim/lazy-auto-update`; delete it to force an update on the next start. Skipped in containers and when no UI is attached. `install.sh` installs the pinned versions and parsers without updating.
 - [x] Hyprland stays out of swap: `install.sh` sets `MemorySwapMax=0` and `MemoryMin=512M` on `wayland-wm@hyprland.desktop.service` when Hyprland is installed.
 - [ ] Install the other formatters and linters on this machine: `stylua`, `shfmt`, `yamlfmt`, `ruff`, `shellcheck`
