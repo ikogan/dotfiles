@@ -54,10 +54,10 @@ hl.window_rule({ match = { class = "^(vesktop|discord)$" }, monitor = PRIMARY_MO
 hl.window_rule({ match = { class = "^(.*[Cc]alc.*)$" }, float = true, size = { "max(monitor_w, monitor_h)*0.17", "min(monitor_w, monitor_h)*0.43" } })
 hl.window_rule({ match = { class = "^(org\\.kde\\.keditfiletype)$" }, float = true })
 hl.window_rule({
-    match  = { class = "^(org\\.keepassxc\\.KeePassXC)$", title = "^(KeePassXC|.+\\.kdbx.* - KeePassXC)$" },
+    match  = { class = "^(org\\.keepassxc\\.KeePassXC)$", title = "^(KeePassXC|.+ - KeePassXC)$" },
     float  = true,
     center = true,
-    size   = { "monitor_w*0.55", "monitor_h*0.65" },
+    size   = { "min(1337, monitor_w*0.9)", "min(1027, monitor_h*0.9)" },
 })
 hl.window_rule({ match = { class = "^(org\\.kde\\.ark)$" }, size = { "max(monitor_w, monitor_h)*0.40", "min(monitor_w, monitor_h)*0.40" } })
 hl.window_rule({ match = { class = "^(.*swash)$", title = "^(Swash)$" }, min_size = { "max(monitor_w, monitor_h)*0.35", "min(monitor_w, monitor_h)*0.35" }, float = true })
