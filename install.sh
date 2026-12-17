@@ -706,6 +706,27 @@ for EACH in "${HARNESS_LINKS[@]}"; do
     fi
 done
 
+# The AUR split package always installs the old Horizon client next to the new
+# one, and the old one claims the login callback links, so sign-in from Next's
+# browser lands in the old client. Hidden=true makes its .desktop file count as
+# deleted, both in menus and for link handling.
+HORIZON_OLD_HIDE="${HOME}/.local/share/applications/horizon.client.desktop"
+if [[ -f /usr/share/applications/horizon.client.next.desktop ]]; then
+    info "Omnissa Horizon Client Next found; hiding the old client..."
+    mkdir -p "$(dirname "${HORIZON_OLD_HIDE}")"
+    printf '[Desktop Entry]\nType=Application\nName=Omnissa Horizon Client\nHidden=true\nX-Dotfiles-Managed=true\n' \
+        > "${HORIZON_OLD_HIDE}"
+    if has_cmd xdg-mime; then
+        xdg-mime default horizon.client.next.desktop \
+            x-scheme-handler/horizon-client x-scheme-handler/vmware-view \
+            || warn "⚠️  Failed to make Horizon Client Next the handler for horizon-client:// links."
+    else
+        warn "⚠️  xdg-mime not found; horizon-client:// links may still open the old Horizon client."
+    fi
+elif grep -qx 'X-Dotfiles-Managed=true' "${HORIZON_OLD_HIDE}" 2>/dev/null; then
+    rm -f "${HORIZON_OLD_HIDE}"
+fi
+
 if has_cmd noctalia; then
     info "Installing Noctalia lock hooks..."
     for EACH in wpctl pw-dump jq; do
