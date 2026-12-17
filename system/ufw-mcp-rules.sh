@@ -1,9 +1,10 @@
 #!/bin/bash
 # Allow the MCP ports from every docker bridge subnet through ufw.
 #
-# Usage: ufw-mcp-rules [--check]
-#   --check  exit 10 if rules are missing, 0 otherwise (no root needed)
-#   default  add the missing rules (needs root)
+# Usage: ufw-mcp-rules [--check | --remove]
+#   --check   exit 10 if rules are missing, 0 otherwise (no root needed)
+#   --remove  delete every rule for the MCP ports, from any subnet (needs root)
+#   default   add the missing rules (needs root)
 
 UFW_RULES="/etc/ufw/user.rules"
 NEEDS_INSTALL=10
@@ -48,6 +49,28 @@ ufw_missing_rules() {
 }
 
 has_cmd ufw || exit 0
+
+# Prints "port subnet" for each existing rule on an MCP port.
+ufw_existing_rules() {
+    local port
+    for port in "${MCP_PORTS[@]}"; do
+        sed -n -E "s|^### tuple ### allow tcp ${port} 0\.0\.0\.0/0 any ([0-9./]+) in\$|${port} \\1|p" "${UFW_RULES}" 2>/dev/null
+    done
+}
+
+if [[ "${1:-}" = "--remove" ]]; then
+    if [[ "${EUID}" -ne 0 ]]; then
+        echo "ufw-mcp-rules: must run as root to remove rules." >&2
+        exit 1
+    fi
+    while read -r port subnet; do
+        [[ -n "${port}" ]] || continue
+        echo "Removing the ${port}/tcp rule for ${subnet}..."
+        ufw delete allow proto tcp from "${subnet}" to any port "${port}" >/dev/null \
+            || echo "⚠️  Failed to remove the ${port}/tcp rule for ${subnet}." >&2
+    done < <(ufw_existing_rules)
+    exit 0
+fi
 
 if [[ "$(ufw_subnets)" = "" ]]; then
     echo "⚠️  Could not determine any docker bridge subnet. Skipping ufw rules for MCP ports." >&2

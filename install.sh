@@ -7,11 +7,17 @@ PATH="${HOME}"/.local/bin:"${PATH}"
 PATH="${KREW_ROOT:-${HOME}/.krew}/bin:${PATH}"
 
 SYSTEM_ARGS=()
+AI_ARG=""
 for arg in "$@"; do
     case "${arg}" in
         --no-memory|--no-network|--no-io|--io-rebench|--remove-io) SYSTEM_ARGS+=("${arg}") ;;
+        --no-ai) AI_ARG="off" ;;
+        --with-ai) AI_ARG="on" ;;
         *)
-            echo "Usage: $0 [--no-memory] [--no-network] [--no-io | --io-rebench | --remove-io]" >&2
+            echo "Usage: $0 [--no-ai | --with-ai] [--no-memory] [--no-network] [--no-io | --io-rebench | --remove-io]" >&2
+            echo "  --no-ai       skip the MCP servers and coding-agent setup, remove what was installed," >&2
+            echo "                and remember it in ~/.dotfilesrc (DOTFILES_NO_AI=1)" >&2
+            echo "  --with-ai     turn the MCP servers and coding-agent setup back on" >&2
             echo "  --no-memory   skip the system memory reclaim and compaction settings" >&2
             echo "  --no-network  skip preferring wired over Wi-Fi (route metrics and ARP settings)" >&2
             echo "  --no-io       skip io.cost I/O sharing for the root disk" >&2
@@ -314,6 +320,29 @@ else
         warn "⚠️  Continuing without temporary directory. Download/extract-based installs will be skipped."
 fi
 
+# DOTFILES_NO_AI=1 in ~/.dotfilesrc skips the MCP servers and coding-agent
+# setup on this machine and removes what an earlier run installed.
+DOTFILESRC="${HOME}/.dotfilesrc"
+if [[ "${AI_ARG}" == "off" ]] && ! grep -qx 'DOTFILES_NO_AI=1' "${DOTFILESRC}" 2>/dev/null; then
+    sed -i '/^DOTFILES_NO_AI=/d' "${DOTFILESRC}" 2>/dev/null
+    printf 'DOTFILES_NO_AI=1\n' >> "${DOTFILESRC}"
+    info "Saved DOTFILES_NO_AI=1 in ${DOTFILESRC}."
+elif [[ "${AI_ARG}" == "on" ]] && [[ -f "${DOTFILESRC}" ]]; then
+    sed -i '/^DOTFILES_NO_AI=/d' "${DOTFILESRC}"
+fi
+NO_AI=""
+if [[ "${AI_ARG}" == "off" ]]; then
+    NO_AI="1"
+elif [[ "${AI_ARG}" != "on" ]]; then
+    NO_AI="${DOTFILES_NO_AI:-}"
+    if [[ -z "${NO_AI}" && -f "${DOTFILESRC}" ]]; then
+        # shellcheck disable=SC1090
+        NO_AI="$(. "${DOTFILESRC}" >/dev/null 2>&1; printf '%s' "${DOTFILES_NO_AI:-}")"
+    fi
+    [[ "${NO_AI}" == "0" ]] && NO_AI=""
+fi
+[[ -n "${NO_AI}" ]] && info "DOTFILES_NO_AI is set: skipping the MCP servers and coding-agent setup."
+
 info "Installing for ${LOCAL_OS} on ${LOCAL_ARCH[*]}..."
 
 info "Installing custom binaries..."
@@ -414,160 +443,163 @@ else
     warn "⚠️  Skipping GitHub CLI (gh) installation because temporary directory is unavailable."
 fi
 
-download_latest_release "grafana/mcp-grafana" "mcp-grafana" "tar.gz" || exit 1
-extract_download "mcp-grafana" "tar.gz" || exit 1
-install --mode=0755 "${TEMP_DIR}/mcp-grafana" "$HOME/.local/bin/mcp-grafana" || exit 1
-info "🎉 Successfully installed mcp-grafana!"
+# MCP servers, the yq setup-mcp needs, and reminders for their credentials.
+if [[ -z "${NO_AI}" ]]; then
+    download_latest_release "grafana/mcp-grafana" "mcp-grafana" "tar.gz" || exit 1
+    extract_download "mcp-grafana" "tar.gz" || exit 1
+    install --mode=0755 "${TEMP_DIR}/mcp-grafana" "$HOME/.local/bin/mcp-grafana" || exit 1
+    info "🎉 Successfully installed mcp-grafana!"
 
-if [[ -n "${TEMP_DIR}" ]]; then
-    if download_latest_release "containers/kubernetes-mcp-server" "kubernetes-mcp-server" "" \
-        && install --mode=0755 "${TEMP_DIR}/kubernetes-mcp-server" "$HOME/.local/bin/kubernetes-mcp-server"; then
-        info "🎉 Successfully installed kubernetes-mcp-server!"
+    if [[ -n "${TEMP_DIR}" ]]; then
+        if download_latest_release "containers/kubernetes-mcp-server" "kubernetes-mcp-server" "" \
+            && install --mode=0755 "${TEMP_DIR}/kubernetes-mcp-server" "$HOME/.local/bin/kubernetes-mcp-server"; then
+            info "🎉 Successfully installed kubernetes-mcp-server!"
+        else
+            warn "⚠️  Failed to install kubernetes-mcp-server."
+        fi
     else
-        warn "⚠️  Failed to install kubernetes-mcp-server."
+        warn "⚠️  Skipping kubernetes-mcp-server installation because temporary directory is unavailable."
     fi
-else
-    warn "⚠️  Skipping kubernetes-mcp-server installation because temporary directory is unavailable."
-fi
 
-# gitea-mcp is released on gitea.com rather than GitHub; verify against the
-# release checksums before installing.
-install_gitea_mcp() {
-    local tag version arch asset base
-    tag="$(curl -fsSL https://gitea.com/api/v1/repos/gitea/gitea-mcp/releases/latest \
-        | grep -o '"tag_name":"[^"]*"' | cut -d'"' -f4)" || return 1
-    [[ -n "$tag" ]] || return 1
-    version="${tag#v}"
-    case "$(uname -m)" in
-        x86_64) arch="x86_64" ;;
-        aarch64|arm64) arch="arm64" ;;
-        *) return 1 ;;
-    esac
-    asset="gitea-mcp_Linux_${arch}.tar.gz"
-    base="https://gitea.com/gitea/gitea-mcp/releases/download/${tag}"
-    curl -fsSL -o "${TEMP_DIR}/${asset}" "${base}/${asset}" \
-        && curl -fsSL -o "${TEMP_DIR}/gitea-mcp_${version}_checksums.txt" "${base}/gitea-mcp_${version}_checksums.txt" \
-        && (cd "${TEMP_DIR}" && grep " ${asset}\$" "gitea-mcp_${version}_checksums.txt" | sha256sum -c --quiet -) \
-        && tar -xzf "${TEMP_DIR}/${asset}" -C "${TEMP_DIR}" gitea-mcp \
-        && install --mode=0755 "${TEMP_DIR}/gitea-mcp" "$HOME/.local/bin/gitea-mcp"
-}
+    # gitea-mcp is released on gitea.com rather than GitHub; verify against the
+    # release checksums before installing.
+    install_gitea_mcp() {
+        local tag version arch asset base
+        tag="$(curl -fsSL https://gitea.com/api/v1/repos/gitea/gitea-mcp/releases/latest \
+            | grep -o '"tag_name":"[^"]*"' | cut -d'"' -f4)" || return 1
+        [[ -n "$tag" ]] || return 1
+        version="${tag#v}"
+        case "$(uname -m)" in
+            x86_64) arch="x86_64" ;;
+            aarch64|arm64) arch="arm64" ;;
+            *) return 1 ;;
+        esac
+        asset="gitea-mcp_Linux_${arch}.tar.gz"
+        base="https://gitea.com/gitea/gitea-mcp/releases/download/${tag}"
+        curl -fsSL -o "${TEMP_DIR}/${asset}" "${base}/${asset}" \
+            && curl -fsSL -o "${TEMP_DIR}/gitea-mcp_${version}_checksums.txt" "${base}/gitea-mcp_${version}_checksums.txt" \
+            && (cd "${TEMP_DIR}" && grep " ${asset}\$" "gitea-mcp_${version}_checksums.txt" | sha256sum -c --quiet -) \
+            && tar -xzf "${TEMP_DIR}/${asset}" -C "${TEMP_DIR}" gitea-mcp \
+            && install --mode=0755 "${TEMP_DIR}/gitea-mcp" "$HOME/.local/bin/gitea-mcp"
+    }
 
-if [[ -n "${TEMP_DIR}" ]]; then
-    if install_gitea_mcp; then
-        info "🎉 Successfully installed gitea-mcp!"
+    if [[ -n "${TEMP_DIR}" ]]; then
+        if install_gitea_mcp; then
+            info "🎉 Successfully installed gitea-mcp!"
+        else
+            warn "⚠️  Failed to install gitea-mcp."
+        fi
     else
-        warn "⚠️  Failed to install gitea-mcp."
+        warn "⚠️  Skipping gitea-mcp installation because temporary directory is unavailable."
     fi
-else
-    warn "⚠️  Skipping gitea-mcp installation because temporary directory is unavailable."
-fi
 
-# setup-mcp reads harness/config.yaml with mikefarah/yq. Debian and Ubuntu ship
-# a different `yq` (kislyuk/yq), so install mikefarah's into ~/.local/bin
-# unless the system already provides it.
-is_mikefarah_yq() {
-    [[ -x "$1" ]] && "$1" --version 2>/dev/null | grep -q 'mikefarah'
-}
+    # setup-mcp reads harness/config.yaml with mikefarah/yq. Debian and Ubuntu ship
+    # a different `yq` (kislyuk/yq), so install mikefarah's into ~/.local/bin
+    # unless the system already provides it.
+    is_mikefarah_yq() {
+        [[ -x "$1" ]] && "$1" --version 2>/dev/null | grep -q 'mikefarah'
+    }
 
-# yq's checksums file lists many hashes per asset; checksums_hashes_order
-# names the columns.
-install_yq() {
-    local release tag arch asset base column expected
-    case "$(uname -m)" in
-        x86_64|amd64) arch="amd64" ;;
-        aarch64|arm64) arch="arm64" ;;
-        armv6l|armv7l) arch="arm" ;;
-        i386|i686) arch="386" ;;
-        loongarch64) arch="loong64" ;;
-        riscv64|ppc64le|s390x) arch="$(uname -m)" ;;
-        *) warn "⚠️  No yq build for architecture $(uname -m)."; return 1 ;;
-    esac
-    release="$(curl -fsSL https://api.github.com/repos/mikefarah/yq/releases/latest)" || return 1
-    tag="$(grep -m1 '"tag_name"' <<< "$release" | cut -d'"' -f4)"
-    [[ -n "$tag" ]] || return 1
-    asset="yq_${LOCAL_OS}_${arch}"
-    base="https://github.com/mikefarah/yq/releases/download/${tag}"
-    info "🔗 Downloading yq ${tag} for ${LOCAL_OS}/${arch}..."
-    curl -fsSL -o "${TEMP_DIR}/${asset}" "${base}/${asset}" \
-        && curl -fsSL -o "${TEMP_DIR}/yq_checksums" "${base}/checksums" \
-        && curl -fsSL -o "${TEMP_DIR}/yq_checksums_order" "${base}/checksums_hashes_order" \
-        || return 1
-    column="$(grep -nx 'SHA-256' "${TEMP_DIR}/yq_checksums_order" | cut -d: -f1)"
-    [[ -n "$column" ]] || { warn "⚠️  yq checksums don't list SHA-256."; return 1; }
-    expected="$(awk -v a="$asset" -v c="$((column + 1))" '$1 == a { print $c }' "${TEMP_DIR}/yq_checksums")"
-    [[ -n "$expected" ]] || { warn "⚠️  No yq checksum for ${asset}."; return 1; }
-    (cd "${TEMP_DIR}" && printf '%s  %s\n' "$expected" "$asset" | sha256sum -c --quiet -) || return 1
-    chmod 0755 "${TEMP_DIR}/${asset}"
-    is_mikefarah_yq "${TEMP_DIR}/${asset}" \
-        || { warn "⚠️  The downloaded yq doesn't run on this machine."; return 1; }
-    install --mode=0755 "${TEMP_DIR}/${asset}" "$HOME/.local/bin/yq"
-}
+    # yq's checksums file lists many hashes per asset; checksums_hashes_order
+    # names the columns.
+    install_yq() {
+        local release tag arch asset base column expected
+        case "$(uname -m)" in
+            x86_64|amd64) arch="amd64" ;;
+            aarch64|arm64) arch="arm64" ;;
+            armv6l|armv7l) arch="arm" ;;
+            i386|i686) arch="386" ;;
+            loongarch64) arch="loong64" ;;
+            riscv64|ppc64le|s390x) arch="$(uname -m)" ;;
+            *) warn "⚠️  No yq build for architecture $(uname -m)."; return 1 ;;
+        esac
+        release="$(curl -fsSL https://api.github.com/repos/mikefarah/yq/releases/latest)" || return 1
+        tag="$(grep -m1 '"tag_name"' <<< "$release" | cut -d'"' -f4)"
+        [[ -n "$tag" ]] || return 1
+        asset="yq_${LOCAL_OS}_${arch}"
+        base="https://github.com/mikefarah/yq/releases/download/${tag}"
+        info "🔗 Downloading yq ${tag} for ${LOCAL_OS}/${arch}..."
+        curl -fsSL -o "${TEMP_DIR}/${asset}" "${base}/${asset}" \
+            && curl -fsSL -o "${TEMP_DIR}/yq_checksums" "${base}/checksums" \
+            && curl -fsSL -o "${TEMP_DIR}/yq_checksums_order" "${base}/checksums_hashes_order" \
+            || return 1
+        column="$(grep -nx 'SHA-256' "${TEMP_DIR}/yq_checksums_order" | cut -d: -f1)"
+        [[ -n "$column" ]] || { warn "⚠️  yq checksums don't list SHA-256."; return 1; }
+        expected="$(awk -v a="$asset" -v c="$((column + 1))" '$1 == a { print $c }' "${TEMP_DIR}/yq_checksums")"
+        [[ -n "$expected" ]] || { warn "⚠️  No yq checksum for ${asset}."; return 1; }
+        (cd "${TEMP_DIR}" && printf '%s  %s\n' "$expected" "$asset" | sha256sum -c --quiet -) || return 1
+        chmod 0755 "${TEMP_DIR}/${asset}"
+        is_mikefarah_yq "${TEMP_DIR}/${asset}" \
+            || { warn "⚠️  The downloaded yq doesn't run on this machine."; return 1; }
+        install --mode=0755 "${TEMP_DIR}/${asset}" "$HOME/.local/bin/yq"
+    }
 
-if is_mikefarah_yq /usr/bin/yq || is_mikefarah_yq /usr/local/bin/yq; then
-    info "✅ mikefarah/yq is provided by the system."
-elif [[ -n "${TEMP_DIR}" ]]; then
-    if install_yq; then
-        info "🎉 Successfully installed yq!"
+    if is_mikefarah_yq /usr/bin/yq || is_mikefarah_yq /usr/local/bin/yq; then
+        info "✅ mikefarah/yq is provided by the system."
+    elif [[ -n "${TEMP_DIR}" ]]; then
+        if install_yq; then
+            info "🎉 Successfully installed yq!"
+        else
+            warn "⚠️  Failed to install yq; setup-mcp can't update the agent MCP configs without it."
+        fi
     else
-        warn "⚠️  Failed to install yq; setup-mcp can't update the agent MCP configs without it."
+        warn "⚠️  Skipping yq installation because temporary directory is unavailable."
     fi
-else
-    warn "⚠️  Skipping yq installation because temporary directory is unavailable."
-fi
 
-# The UniFi MCP servers (sirkirby/unifi-mcp) need Python 3.13 or newer. They get
-# their own virtualenv, built from the system Python, which unifi-mcp-run uses.
-# Pinned because the read-only settings unifi-mcp-run sets must keep working.
-UNIFI_MCP_PACKAGES=("unifi-network-mcp==0.53.2" "unifi-protect-mcp==0.15.1")
-UNIFI_MCP_VENV="${HOME}/.local/share/unifi-mcp/venv"
-if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 13))' 2>/dev/null; then
-    warn "⚠️  The UniFi MCP servers need Python 3.13 or newer as /usr/bin/python3. Skipping them."
-elif /usr/bin/python3 -m venv "${UNIFI_MCP_VENV}" >/dev/null 2>&1 \
-    && "${UNIFI_MCP_VENV}/bin/pip" install --quiet --upgrade "${UNIFI_MCP_PACKAGES[@]}"; then
-    info "🎉 Successfully installed the UniFi MCP servers!"
-else
-    warn "⚠️  Failed to install the UniFi MCP servers into ${UNIFI_MCP_VENV}."
-fi
+    # The UniFi MCP servers (sirkirby/unifi-mcp) need Python 3.13 or newer. They get
+    # their own virtualenv, built from the system Python, which unifi-mcp-run uses.
+    # Pinned because the read-only settings unifi-mcp-run sets must keep working.
+    UNIFI_MCP_PACKAGES=("unifi-network-mcp==0.53.2" "unifi-protect-mcp==0.15.1")
+    UNIFI_MCP_VENV="${HOME}/.local/share/unifi-mcp/venv"
+    if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 13))' 2>/dev/null; then
+        warn "⚠️  The UniFi MCP servers need Python 3.13 or newer as /usr/bin/python3. Skipping them."
+    elif /usr/bin/python3 -m venv "${UNIFI_MCP_VENV}" >/dev/null 2>&1 \
+        && "${UNIFI_MCP_VENV}/bin/pip" install --quiet --upgrade "${UNIFI_MCP_PACKAGES[@]}"; then
+        info "🎉 Successfully installed the UniFi MCP servers!"
+    else
+        warn "⚠️  Failed to install the UniFi MCP servers into ${UNIFI_MCP_VENV}."
+    fi
 
-dotfilesrc_var() {
-    [[ -f "${HOME}/.dotfilesrc" ]] || return 0
-    (. "${HOME}/.dotfilesrc" >/dev/null 2>&1; printf '%s' "${!1:-}")
-}
+    dotfilesrc_var() {
+        [[ -f "${HOME}/.dotfilesrc" ]] || return 0
+        (. "${HOME}/.dotfilesrc" >/dev/null 2>&1; printf '%s' "${!1:-}")
+    }
 
-GITEA_HOST="${GITEA_HOST:-$(dotfilesrc_var GITEA_HOST)}"
-GRAFANA_URL="${GRAFANA_URL:-$(dotfilesrc_var GRAFANA_URL)}"
+    GITEA_HOST="${GITEA_HOST:-$(dotfilesrc_var GITEA_HOST)}"
+    GRAFANA_URL="${GRAFANA_URL:-$(dotfilesrc_var GRAFANA_URL)}"
 
-has_gitea_token() {
-    [[ -n "$(secret-tool lookup service gitea-mcp url "${GITEA_HOST}" 2>/dev/null)" ]]
-}
+    has_gitea_token() {
+        [[ -n "$(secret-tool lookup service gitea-mcp url "${GITEA_HOST}" 2>/dev/null)" ]]
+    }
 
-has_grafana_key() {
-    grep -qE '^GRAFANA_SERVICE_ACCOUNT_TOKEN=.+' "${HOME}/.config/mcp/mcp-grafana.env" 2>/dev/null \
-        || grep -qE '"GRAFANA_API_KEY"[[:space:]]*:[[:space:]]*"[^"]+"' "${HOME}/.copilot/mcp-config.json" 2>/dev/null
-}
+    has_grafana_key() {
+        grep -qE '^GRAFANA_SERVICE_ACCOUNT_TOKEN=.+' "${HOME}/.config/mcp/mcp-grafana.env" 2>/dev/null \
+            || grep -qE '"GRAFANA_API_KEY"[[:space:]]*:[[:space:]]*"[^"]+"' "${HOME}/.copilot/mcp-config.json" 2>/dev/null
+    }
 
-if ! has_cmd secret-tool; then
-    warn "⚠️  secret-tool is not installed, so the gitea-mcp token can't be checked or read."
-    warn "   Install libsecret's command-line tools with your package manager:"
-    warn "   Arch/CachyOS: sudo pacman -S libsecret    Debian/Ubuntu: sudo apt install libsecret-tools"
-elif [[ -z "${GITEA_HOST}" ]]; then
-    warn "⚠️  Set GITEA_HOST in ~/.dotfilesrc so gitea-mcp knows which Gitea server to use."
-elif ! has_gitea_token; then
-    warn "⚠️  Remember to store the Gitea token for gitea-mcp in the keyring:"
-    warn "   secret-tool store --label='gitea-mcp token' service gitea-mcp url ${GITEA_HOST}"
-fi
+    if ! has_cmd secret-tool; then
+        warn "⚠️  secret-tool is not installed, so the gitea-mcp token can't be checked or read."
+        warn "   Install libsecret's command-line tools with your package manager:"
+        warn "   Arch/CachyOS: sudo pacman -S libsecret    Debian/Ubuntu: sudo apt install libsecret-tools"
+    elif [[ -z "${GITEA_HOST}" ]]; then
+        warn "⚠️  Set GITEA_HOST in ~/.dotfilesrc so gitea-mcp knows which Gitea server to use."
+    elif ! has_gitea_token; then
+        warn "⚠️  Remember to store the Gitea token for gitea-mcp in the keyring:"
+        warn "   secret-tool store --label='gitea-mcp token' service gitea-mcp url ${GITEA_HOST}"
+    fi
 
-UNIFI_HOST="${UNIFI_HOST:-$(dotfilesrc_var UNIFI_HOST)}"
-if [[ -z "${UNIFI_HOST}" || -z "${UNIFI_USERNAME:-$(dotfilesrc_var UNIFI_USERNAME)}" ]]; then
-    warn "⚠️  Set UNIFI_HOST and UNIFI_USERNAME (a local UniFi OS account) in ~/.dotfilesrc to run the UniFi MCP servers."
-elif has_cmd secret-tool && [[ -z "$(secret-tool lookup service unifi-mcp url "https://${UNIFI_HOST}" 2>/dev/null)" ]]; then
-    warn "⚠️  Remember to store the UniFi account's password for the UniFi MCP servers in the keyring:"
-    warn "   secret-tool store --label='unifi-mcp password' service unifi-mcp url https://${UNIFI_HOST}"
-fi
+    UNIFI_HOST="${UNIFI_HOST:-$(dotfilesrc_var UNIFI_HOST)}"
+    if [[ -z "${UNIFI_HOST}" || -z "${UNIFI_USERNAME:-$(dotfilesrc_var UNIFI_USERNAME)}" ]]; then
+        warn "⚠️  Set UNIFI_HOST and UNIFI_USERNAME (a local UniFi OS account) in ~/.dotfilesrc to run the UniFi MCP servers."
+    elif has_cmd secret-tool && [[ -z "$(secret-tool lookup service unifi-mcp url "https://${UNIFI_HOST}" 2>/dev/null)" ]]; then
+        warn "⚠️  Remember to store the UniFi account's password for the UniFi MCP servers in the keyring:"
+        warn "   secret-tool store --label='unifi-mcp password' service unifi-mcp url https://${UNIFI_HOST}"
+    fi
 
-if ! has_grafana_key; then
-    warn "⚠️  Remember to add GRAFANA_SERVICE_ACCOUNT_TOKEN to ~/.config/mcp/mcp-grafana.env (setup-mcp prompts for it)"
-    warn "   Generate it at: ${GRAFANA_URL:-your Grafana} → Administration → Service Accounts → Add service account token"
+    if ! has_grafana_key; then
+        warn "⚠️  Remember to add GRAFANA_SERVICE_ACCOUNT_TOKEN to ~/.config/mcp/mcp-grafana.env (setup-mcp prompts for it)"
+        warn "   Generate it at: ${GRAFANA_URL:-your Grafana} → Administration → Service Accounts → Add service account token"
+    fi
 fi
 
 if [[ "$(uname -o)" = "Android" ]]; then
@@ -644,67 +676,77 @@ info "Linking local binaries and scripts..."
 ln -sf "${SCRIPTPATH}/kubeseal-interactive" "${HOME}/.local/bin/kubeseal-interactive"
 
 for EACH in "${SCRIPTPATH}"/scripts/*; do
+    if [[ -n "${NO_AI}" ]]; then
+        case "$(basename "${EACH}")" in
+            agent-dev.sh|setup-mcp.sh) continue ;;
+        esac
+    fi
     if [[ -f "${EACH}" ]]; then
         ln -sf "${EACH}" ~/.local/bin/"$(basename "${EACH%.*}")"
     fi
 done
 
-# agent-dev picks its agent harness from the name it's run as.
-for HARNESS in opencode claude copilot; do
-    ln -sf "${SCRIPTPATH}/scripts/agent-dev.sh" "${HOME}/.local/bin/${HARNESS}-dev"
-done
-
-# Link a dotfiles file or directory to a harness config path, leaving a real
-# file or directory there alone.
-link_harness_file() {
-    local src="$1" dest="$2"
-    if [[ -e "${dest}" && ! -L "${dest}" ]]; then
-        warn "⚠️  ${dest} exists and isn't a link; not replacing it."
-        return 0
-    fi
-    mkdir -p "$(dirname "${dest}")"
-    ln -sfn "${src}" "${dest}"
-}
-
-# Skills: Claude Code reads ~/.claude/skills, and OpenCode reads that directory
-# too, so it gets no links of its own (they would duplicate the shared ones).
-# Copilot CLI reads ~/.copilot/skills. agent-dev mounts the same directory into
-# its agent containers.
-COPILOT_DIR="${COPILOT_HOME:-${HOME}/.copilot}"
-SKILL_DIRS=("${HOME}/.claude/skills")
-[[ -d "${COPILOT_DIR}" ]] && SKILL_DIRS+=("${COPILOT_DIR}/skills")
-info "Linking agent skills..."
-for EACH in "${SCRIPTPATH}"/skills/*/; do
-    for SKILL_DIR in "${SKILL_DIRS[@]}"; do
-        link_harness_file "${EACH%/}" "${SKILL_DIR}/$(basename "${EACH}")"
+if [[ -n "${NO_AI}" ]]; then
+    info "Removing the MCP servers and coding-agent setup..."
+    bash "${SCRIPTPATH}/scripts/remove-ai.sh" || warn "⚠️  Removing the MCP and coding-agent setup finished with warnings."
+else
+    # agent-dev picks its agent harness from the name it's run as.
+    for HARNESS in opencode claude copilot; do
+        ln -sf "${SCRIPTPATH}/scripts/agent-dev.sh" "${HOME}/.local/bin/${HARNESS}-dev"
     done
-done
 
-# Global instructions, when harness/user-instructions.md exists. OpenCode reads
-# ~/.claude/CLAUDE.md when ~/.config/opencode/AGENTS.md doesn't exist.
-HARNESS_INSTRUCTIONS="${SCRIPTPATH}/harness/user-instructions.md"
-if [[ -f "${HARNESS_INSTRUCTIONS}" ]]; then
-    info "Linking agent instructions..."
-    link_harness_file "${HARNESS_INSTRUCTIONS}" "${HOME}/.claude/CLAUDE.md"
-    [[ -d "${COPILOT_DIR}" ]] \
-        && link_harness_file "${HARNESS_INSTRUCTIONS}" "${COPILOT_DIR}/copilot-instructions.md"
-    [[ -e "${XDG_CONFIG_HOME:-${HOME}/.config}/opencode/AGENTS.md" ]] \
-        && warn "⚠️  ~/.config/opencode/AGENTS.md exists, so OpenCode won't read the shared instructions."
-fi
+    # Link a dotfiles file or directory to a harness config path, leaving a real
+    # file or directory there alone.
+    link_harness_file() {
+        local src="$1" dest="$2"
+        if [[ -e "${dest}" && ! -L "${dest}" ]]; then
+            warn "⚠️  ${dest} exists and isn't a link; not replacing it."
+            return 0
+        fi
+        mkdir -p "$(dirname "${dest}")"
+        ln -sfn "${src}" "${dest}"
+    }
 
-# Remove links to dotfiles that moved or were deleted, and the old links in
-# OpenCode's own skills directory, which would duplicate the shared ones.
-HARNESS_LINKS=("${XDG_CONFIG_HOME:-${HOME}/.config}"/opencode/skills/*
-    "${HOME}/.claude/CLAUDE.md" "${COPILOT_DIR}/copilot-instructions.md")
-for SKILL_DIR in "${SKILL_DIRS[@]}"; do
-    HARNESS_LINKS+=("${SKILL_DIR}"/*)
-done
-for EACH in "${HARNESS_LINKS[@]}"; do
-    [[ -L "${EACH}" && "$(readlink "${EACH}")" == "${SCRIPTPATH}"/* ]] || continue
-    if [[ "${EACH}" == */opencode/skills/* || ! -e "${EACH}" ]]; then
-        rm -f "${EACH}"
+    # Skills: Claude Code reads ~/.claude/skills, and OpenCode reads that directory
+    # too, so it gets no links of its own (they would duplicate the shared ones).
+    # Copilot CLI reads ~/.copilot/skills. agent-dev mounts the same directory into
+    # its agent containers.
+    COPILOT_DIR="${COPILOT_HOME:-${HOME}/.copilot}"
+    SKILL_DIRS=("${HOME}/.claude/skills")
+    [[ -d "${COPILOT_DIR}" ]] && SKILL_DIRS+=("${COPILOT_DIR}/skills")
+    info "Linking agent skills..."
+    for EACH in "${SCRIPTPATH}"/skills/*/; do
+        for SKILL_DIR in "${SKILL_DIRS[@]}"; do
+            link_harness_file "${EACH%/}" "${SKILL_DIR}/$(basename "${EACH}")"
+        done
+    done
+
+    # Global instructions, when harness/user-instructions.md exists. OpenCode reads
+    # ~/.claude/CLAUDE.md when ~/.config/opencode/AGENTS.md doesn't exist.
+    HARNESS_INSTRUCTIONS="${SCRIPTPATH}/harness/user-instructions.md"
+    if [[ -f "${HARNESS_INSTRUCTIONS}" ]]; then
+        info "Linking agent instructions..."
+        link_harness_file "${HARNESS_INSTRUCTIONS}" "${HOME}/.claude/CLAUDE.md"
+        [[ -d "${COPILOT_DIR}" ]] \
+            && link_harness_file "${HARNESS_INSTRUCTIONS}" "${COPILOT_DIR}/copilot-instructions.md"
+        [[ -e "${XDG_CONFIG_HOME:-${HOME}/.config}/opencode/AGENTS.md" ]] \
+            && warn "⚠️  ~/.config/opencode/AGENTS.md exists, so OpenCode won't read the shared instructions."
     fi
-done
+
+    # Remove links to dotfiles that moved or were deleted, and the old links in
+    # OpenCode's own skills directory, which would duplicate the shared ones.
+    HARNESS_LINKS=("${XDG_CONFIG_HOME:-${HOME}/.config}"/opencode/skills/*
+        "${HOME}/.claude/CLAUDE.md" "${COPILOT_DIR}/copilot-instructions.md")
+    for SKILL_DIR in "${SKILL_DIRS[@]}"; do
+        HARNESS_LINKS+=("${SKILL_DIR}"/*)
+    done
+    for EACH in "${HARNESS_LINKS[@]}"; do
+        [[ -L "${EACH}" && "$(readlink "${EACH}")" == "${SCRIPTPATH}"/* ]] || continue
+        if [[ "${EACH}" == */opencode/skills/* || ! -e "${EACH}" ]]; then
+            rm -f "${EACH}"
+        fi
+    done
+fi
 
 # The AUR split package always installs the old Horizon client next to the new
 # one, and the old one claims the login callback links, so sign-in from Next's
@@ -946,7 +988,7 @@ fi
 
 popd &>/dev/null || exit
 
-if [[ -x "${SCRIPTPATH}/scripts/setup-mcp.sh" ]]; then
+if [[ -z "${NO_AI}" ]] && [[ -x "${SCRIPTPATH}/scripts/setup-mcp.sh" ]]; then
     info "Setting up MCP servers (systemd user units + OpenCode, Claude and Copilot configs)..."
     "${SCRIPTPATH}/scripts/setup-mcp.sh" || warn "⚠️  MCP setup completed with warnings."
 fi
@@ -960,12 +1002,12 @@ if has_battery && is_physical_device; then
     SYSTEM_ARGS+=("--power")
 fi
 
-if has_cmd ufw; then
-    SYSTEM_ARGS+=("--ufw")
-fi
-
-if has_cmd docker; then
-    SYSTEM_ARGS+=("--docker")
+# The ufw rules and docker refresh unit only serve the MCP servers.
+if [[ -n "${NO_AI}" ]]; then
+    SYSTEM_ARGS+=("--remove-mcp")
+else
+    has_cmd ufw && SYSTEM_ARGS+=("--ufw")
+    has_cmd docker && SYSTEM_ARGS+=("--docker")
 fi
 
 # install-system.sh decides itself whether memory tuning applies here.
@@ -976,7 +1018,7 @@ if [[ "${LOCAL_OS}" == "linux" ]]; then
         warn "⚠️  System files need installing, but sudo isn't available here. Re-run install.sh from a terminal as an admin user."
     elif [[ "${system_status}" -eq 10 ]]; then
         info "Installing system files (needs root)..."
-        if sudo -p "[sudo] password for %u to install system files (power profiles, ufw rules, docker refresh for MCP servers, memory tuning, network routing, io.cost): " \
+        if sudo -p "[sudo] password for %u to install system files (power profiles, ufw rules and docker refresh for MCP servers, memory tuning, network routing, io.cost): " \
             "${SCRIPTPATH}/install-system.sh" "${SYSTEM_ARGS[@]}"; then
             info "🎉 Successfully installed system files!"
         else

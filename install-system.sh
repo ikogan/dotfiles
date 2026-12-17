@@ -14,6 +14,7 @@ DO_IO="true"
 DO_NETWORK="true"
 IO_REBENCH=""
 IO_REMOVE=""
+MCP_REMOVE=""
 
 has_cmd() {
     command -v "$1" >/dev/null 2>&1
@@ -151,6 +152,31 @@ docker_install() {
     systemctl enable docker-network-refresh.service || return 1
 }
 
+# The ufw rules and docker refresh unit only serve the MCP servers. The rules
+# are deleted before the script that tracks them, so an interrupted removal can
+# run again.
+mcp_needs_remove() {
+    local entry dest
+    for entry in "${UFW_TARGETS[@]}" "${DOCKER_TARGETS[@]}"; do
+        IFS=: read -r _ dest _ <<< "${entry}"
+        [[ -e "${dest}" ]] && return 0
+    done
+    return 1
+}
+
+mcp_remove() {
+    local entry dest
+    if [[ -x /usr/local/libexec/ufw-mcp-rules ]] && has_cmd ufw; then
+        /usr/local/libexec/ufw-mcp-rules --remove || return 1
+    fi
+    systemctl disable docker-network-refresh.service 2>/dev/null
+    for entry in "${UFW_TARGETS[@]}" "${DOCKER_TARGETS[@]}"; do
+        IFS=: read -r _ dest _ <<< "${entry}"
+        rm -f "${dest}"
+    done
+    systemctl daemon-reload
+}
+
 # Prints "key value" for each setting in a sysctl file under system/.
 sysctl_settings() {
     sed -n -E 's/^([a-z_.-]+)[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1 \2/p' "${SYSTEM_DIR}/$1"
@@ -259,7 +285,7 @@ io_remove() {
 }
 
 usage() {
-    echo "Usage: $0 [--power] [--ufw] [--docker] [--no-memory] [--no-network] [--no-io | --io-rebench | --remove-io]" >&2
+    echo "Usage: $0 [--power] [--ufw] [--docker | --remove-mcp] [--no-memory] [--no-network] [--no-io | --io-rebench | --remove-io]" >&2
     exit 2
 }
 
@@ -273,6 +299,7 @@ for arg in "$@"; do
         --no-io) DO_IO="" ;;
         --io-rebench) IO_REBENCH="true" ;;
         --remove-io) IO_REMOVE="true" ;;
+        --remove-mcp) MCP_REMOVE="true" ;;
         *) usage ;;
     esac
 done
@@ -282,6 +309,9 @@ if [[ -n "${IO_REMOVE}" && ( -z "${DO_IO}" || -n "${IO_REBENCH}" ) ]] \
     usage
 fi
 [[ -n "${IO_REMOVE}" ]] && DO_IO=""
+if [[ -n "${MCP_REMOVE}" && ( -n "${DO_UFW}" || -n "${DO_DOCKER}" ) ]]; then
+    usage
+fi
 
 # Memory tuning is on by default, but only for desktop-class machines.
 if [[ -n "${DO_MEMORY}" ]] && ! is_desktop_class; then
@@ -308,8 +338,12 @@ if [[ -n "${IO_REMOVE}" ]] && ! io_needs_remove; then
     IO_REMOVE=""
 fi
 
+if [[ -n "${MCP_REMOVE}" ]] && ! mcp_needs_remove; then
+    MCP_REMOVE=""
+fi
+
 if [[ -z "${DO_POWER}" ]] && [[ -z "${DO_UFW}" ]] && [[ -z "${DO_DOCKER}" ]] && [[ -z "${DO_MEMORY}" ]] \
-    && [[ -z "${DO_NETWORK}" ]] && [[ -z "${DO_IO}" ]] && [[ -z "${IO_REMOVE}" ]]; then
+    && [[ -z "${DO_NETWORK}" ]] && [[ -z "${DO_IO}" ]] && [[ -z "${IO_REMOVE}" ]] && [[ -z "${MCP_REMOVE}" ]]; then
     exit 0
 fi
 
@@ -341,6 +375,10 @@ if [[ "${EUID}" -ne 0 ]]; then
     fi
     if [[ -n "${IO_REMOVE}" ]]; then
         echo "io.cost needs to be removed."
+        needs="true"
+    fi
+    if [[ -n "${MCP_REMOVE}" ]]; then
+        echo "The ufw rules and docker refresh unit for the MCP servers need to be removed."
         needs="true"
     fi
     if [[ -n "${needs}" ]]; then
@@ -397,4 +435,12 @@ fi
 if [[ -n "${IO_REMOVE}" ]]; then
     io_remove
     info "🎉 io.cost removed."
+fi
+
+if [[ -n "${MCP_REMOVE}" ]]; then
+    if mcp_remove; then
+        info "🎉 Removed the ufw rules and docker refresh unit for the MCP servers."
+    else
+        warn "⚠️  Failed to remove the ufw rules for the MCP servers."
+    fi
 fi

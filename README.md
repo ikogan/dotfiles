@@ -40,6 +40,29 @@ copies it into the service's env file (see [MCP servers](#mcp-servers)).
 
 `install.sh` uses `${HOME}/.tmp` for temp working directories, so it does not rely on `/tmp` being executable.
 
+### Skipping the MCP and coding-agent setup
+
+`./install.sh --no-ai` skips the MCP servers and the coding-agent setup on this
+machine, removes what earlier runs installed, and saves `DOTFILES_NO_AI=1` in
+`~/.dotfilesrc` so later runs keep skipping them. `./install.sh --with-ai` turns
+them back on.
+
+The removal (`scripts/remove-ai.sh`, plus `install-system.sh --remove-mcp` for
+the root-owned parts) takes out:
+
+- the MCP servers from `harness/config.yaml` in the OpenCode, Claude Code and
+  Copilot CLI configs; the rest of those configs stays
+- the MCP systemd user units and timer, their binaries and launchers in
+  `~/.local/bin`, and the `yq` installed for `setup-mcp`
+- `~/.config/mcp` (including the Grafana token) and the UniFi MCP virtualenv
+- the `agent-dev` launchers, and the skill and instruction links in `~/.claude`
+  and `~/.copilot`
+- the ufw rules for the MCP ports and the docker refresh unit (with sudo)
+
+It leaves the agent CLIs themselves, Copilot in Neovim and Vim, the
+`tmux-agent-layout` link the tmux config uses, and MCP tokens stored in the
+keyring.
+
 ## Hyprland
 
 `hypr/config/` replaces `~/.config/hypr/config/`. It started from the CachyOS
