@@ -880,6 +880,11 @@ ln -sf "${SCRIPTPATH}/bashrc" ~/.bashrc
 mkdir -p "${HOME}/.config"
 bash "${SCRIPTPATH}/scripts/render-starship.sh"
 
+if [[ -z "${IN_DEVCONTAINER}" ]]; then
+    bash "${SCRIPTPATH}/scripts/set-monospace-font.sh" \
+        || warn "⚠️  Failed to set the monospace font."
+fi
+
 if [[ -z "${IN_DEVCONTAINER}" ]] && has_cmd vim; then
     ln -sf "${SCRIPTPATH}/vim/vimrc" ~/.vimrc
 fi
