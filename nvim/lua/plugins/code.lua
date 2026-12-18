@@ -69,6 +69,19 @@ return {
             },
             formatters = {
                 shfmt = { prepend_args = { "-i", "4" } },
+                yamlfmt = {
+                    -- -formatter beats a project's yamlfmt config, so only pass it when there is none.
+                    prepend_args = function(_, ctx)
+                        local config = vim.fs.find(
+                            { ".yamlfmt", ".yamlfmt.yml", ".yamlfmt.yaml", "yamlfmt.yml", "yamlfmt.yaml" },
+                            { upward = true, path = ctx.dirname }
+                        )
+                        if #config > 0 then
+                            return {}
+                        end
+                        return { "-formatter", "retain_line_breaks_single=true" }
+                    end,
+                },
             },
             format_on_save = function(bufnr)
                 if vim.g.disable_autoformat or vim.b[bufnr].disable_autoformat then
