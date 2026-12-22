@@ -6,6 +6,17 @@ return {
         config = function()
             require("mini.align").setup()
             require("mini.pairs").setup()
+            -- Close a quote only when the rest of the line is blank, so quoting existing text
+            -- doesn't leave the closing quote next to the opening one.
+            for quote, neigh_pattern in pairs({ ['"'] = "^[^\\]", ["'"] = "^[^%a\\]", ["`"] = "^[^\\]" }) do
+                vim.keymap.set("i", quote, function()
+                    local rest = vim.api.nvim_get_current_line():sub(vim.fn.col("."))
+                    if rest:sub(1, 1) ~= quote and rest:find("%S") then
+                        return quote
+                    end
+                    return require("mini.pairs").closeopen(quote .. quote, neigh_pattern)
+                end, { expr = true, replace_keycodes = false, desc = "Pair " .. quote .. " at end of line" })
+            end
             require("mini.trailspace").setup()
             require("mini.bufremove").setup()
         end,
