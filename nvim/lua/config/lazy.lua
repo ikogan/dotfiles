@@ -21,6 +21,7 @@ require("lazy").setup({
     install = { missing = false, colorscheme = { "molokai" } },
     checker = { enabled = false },
     change_detection = { notify = false },
+    rocks = { enabled = false },
 })
 
 local in_container = vim.fn.filereadable("/.dockerenv") == 1
@@ -53,6 +54,12 @@ local function auto_update()
     end)
 end
 
+local function update_if_due()
+    if update_due() then
+        auto_update()
+    end
+end
+
 if not in_container then
     vim.api.nvim_create_autocmd("VimEnter", {
         once = true,
@@ -70,13 +77,9 @@ if not in_container then
             end
 
             if missing then
-                require("lazy").install({ show = false }):wait(function()
-                    if update_due() then
-                        auto_update()
-                    end
-                end)
-            elseif update_due() then
-                auto_update()
+                require("lazy").install({ show = false }):wait(update_if_due)
+            else
+                update_if_due()
             end
         end,
     })

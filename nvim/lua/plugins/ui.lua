@@ -1,3 +1,7 @@
+local function close_buffer(buf)
+    require("mini.bufremove").delete(buf, false)
+end
+
 return {
     {
         "tomasr/molokai",
@@ -24,12 +28,8 @@ return {
         opts = {
             options = {
                 mode = "buffer",
-                close_command = function(buf)
-                    require("mini.bufremove").delete(buf, false)
-                end,
-                right_mouse_command = function(buf)
-                    require("mini.bufremove").delete(buf, false)
-                end,
+                close_command = close_buffer,
+                right_mouse_command = close_buffer,
                 separator_style = "thin",
                 offsets = {
                     { filetype = "neo-tree", text = "Files", highlight = "Directory", text_align = "left" },

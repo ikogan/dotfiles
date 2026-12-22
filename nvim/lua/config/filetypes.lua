@@ -1,3 +1,9 @@
+local function helm_in_chart(path)
+    if vim.fs.root(path, { "Chart.yaml" }) then
+        return "helm"
+    end
+end
+
 vim.filetype.add({
     extension = {
         gotmpl = "gotmpl",
@@ -7,15 +13,7 @@ vim.filetype.add({
         jinja2 = "jinja",
     },
     pattern = {
-        [".*/templates/.*%.ya?ml"] = function(path)
-            if vim.fs.root(path, { "Chart.yaml" }) then
-                return "helm"
-            end
-        end,
-        [".*/templates/.*%.tpl"] = function(path)
-            if vim.fs.root(path, { "Chart.yaml" }) then
-                return "helm"
-            end
-        end,
+        [".*/templates/.*%.ya?ml"] = helm_in_chart,
+        [".*/templates/.*%.tpl"] = helm_in_chart,
     },
 })
