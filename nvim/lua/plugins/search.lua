@@ -15,6 +15,18 @@ return {
         "folke/flash.nvim",
         event = "VeryLazy",
         opts = {},
+        config = function(_, opts)
+            require("flash").setup(opts)
+            -- molokai links FlashLabel and FlashMatch to the same Search colour, so labels vanish into matches.
+            local function label_colour()
+                vim.api.nvim_set_hl(0, "FlashLabel", { fg = "#000000", bg = "#F92672", bold = true })
+            end
+            label_colour()
+            vim.api.nvim_create_autocmd("ColorScheme", {
+                group = vim.api.nvim_create_augroup("dotfiles-flash-label", { clear = true }),
+                callback = label_colour,
+            })
+        end,
         keys = {
             {
                 "s",
