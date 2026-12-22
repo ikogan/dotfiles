@@ -1,3 +1,6 @@
+local util = require("config/window_util")
+local field, has_tag, set_tag = util.field, util.has_tag, util.set_tag
+
 local M = {}
 
 -- A watched fullscreen window dims once it loses focus. With
@@ -19,27 +22,6 @@ local watched_classes = {
     "^GeForceNOW$",
 }
 
-local function field(obj, key)
-    local ok, value = pcall(function() return obj[key] end)
-    if ok then
-        return value
-    end
-    return nil
-end
-
-local function has_tag(w, wanted)
-    local tags = field(w, "tags") or {}
-    if type(tags) == "string" then
-        tags = { tags }
-    end
-    for _, tag in ipairs(tags) do
-        if tag == wanted then
-            return true
-        end
-    end
-    return false
-end
-
 local function is_game(w)
     if field(w, "content_type") == "game" then
         return true
@@ -51,10 +33,6 @@ local function is_game(w)
         end
     end
     return false
-end
-
-local function set_tag(w, tag, on)
-    hl.dispatch(hl.dsp.window.tag({ tag = (on and "+" or "-") .. tag, window = "address:" .. w.address }))
 end
 
 -- cursor-free records an opt-out, so a game the user switched off isn't

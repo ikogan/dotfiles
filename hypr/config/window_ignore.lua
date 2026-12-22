@@ -1,3 +1,6 @@
+local util = require("config/window_util")
+local field, has_tag, workspace_of = util.field, util.has_tag, util.workspace_of
+
 local M = {}
 
 -- Hyprland can't blur a window's own pixels, only what's behind it. A
@@ -11,96 +14,8 @@ hl.window_rule({
     no_screen_share = true,
 })
 
--- Bulletproof dynamic property extraction for HL.Window userdata
-local function get_window_geometry(w)
-    local wx, wy, ww, wh
-
-    -- Array of possible position coordinate locations in Hyprland Lua
-    local pos_probes = {
-        function() return w.at.x, w.at.y end,
-        function() return w.at[1], w.at[2] end,
-        function() return w.position.x, w.position.y end,
-        function() return w.pos.x, w.pos.y end,
-        function() return w.x, w.y end
-    }
-
-    -- Array of possible dimension locations
-    local size_probes = {
-        function() return w.size.x, w.size.y end,
-        function() return w.size[1], w.size[2] end,
-        function() return w.width, w.height end
-    }
-
-    for _, probe in ipairs(pos_probes) do
-        local success, x, y = pcall(probe)
-        if success and type(x) == "number" and type(y) == "number" then
-            wx, wy = x, y
-            break
-        end
-    end
-
-    for _, probe in ipairs(size_probes) do
-        local success, width, height = pcall(probe)
-        if success and type(width) == "number" and type(height) == "number" then
-            ww, wh = width, height
-            break
-        end
-    end
-
-    return wx, wy, ww, wh
-end
-
-local function is_hovered_window(w, cx, cy)
-	local wx, wy, ww, wh = get_window_geometry(w)
-    
-    local mapped = pcall(function() return w.mapped end) and w.mapped or false
-    local hidden = pcall(function() return w.hidden end) and w.hidden or false
-
-	local hovered_addr = nil
-
-	if mapped and not hidden and wx and wy and ww and wh then
-		if cx >= wx and cx <= wx + ww and cy >= wy and cy <= wy + wh then
-			hovered_addr = w.address
-		end
-	end
-
-	return hovered_addr
-end
-
-local function field(obj, key)
-    local ok, value = pcall(function() return obj[key] end)
-    if ok then
-        return value
-    end
-    return nil
-end
-
-local function workspace_of(w)
-    local ws = field(w, "workspace")
-    if ws == nil then
-        return nil
-    end
-    return field(ws, "id")
-end
-
-local function is_ghosted(w)
-    local tags = field(w, "tags") or {}
-    for _, tag in ipairs(tags) do
-        if tag == "ghosted" then
-            return true
-        end
-    end
-    return false
-end
-
-local function has_tag(w, wanted)
-    local tags = field(w, "tags") or {}
-    for _, tag in ipairs(tags) do
-        if tag == wanted then
-            return true
-        end
-    end
-    return false
+local function hovered(w, cx, cy)
+    return field(w, "mapped") and not field(w, "hidden") and util.contains(w, cx, cy)
 end
 
 local function fullscreen_mode(w)
@@ -142,6 +57,36 @@ local function focus_without_warp(addr_str)
     end, { timeout = 100, type = "oneshot" })
 end
 
+local function restore(w)
+    local addr_str = "address:" .. w.address
+    local mode = has_tag(w, "ghosted-fullscreen") and "fullscreen"
+        or (has_tag(w, "ghosted-maximized") and "maximized" or nil)
+    hl.dispatch(hl.dsp.window.set_prop({ window = addr_str, prop = "no_focus", value = "0" }))
+    for _, tag in ipairs({ "ghosted", "ghosted-fullscreen", "ghosted-maximized" }) do
+        util.set_tag(w, tag, false)
+    end
+    focus_without_warp(addr_str)
+    if mode then
+        hl.dispatch(hl.dsp.window.fullscreen({ mode = mode, action = "set" }))
+    end
+end
+
+local function ghost(w, target)
+    local mode = fullscreen_mode(w)
+    hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen", action = "unset" }))
+    hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset" }))
+    hl.dispatch(hl.dsp.window.set_prop({ window = "address:" .. w.address, prop = "no_focus", value = "1" }))
+    util.set_tag(w, "ghosted", true)
+    if mode then
+        util.set_tag(w, "ghosted-" .. mode, true)
+    end
+    if target.monitor then
+        hl.dispatch(hl.dsp.focus({ monitor = target.monitor }))
+    else
+        hl.dispatch(hl.dsp.focus({ window = "address:" .. target.window }))
+    end
+end
+
 local function get_monitor_bounds()
     local ok, mon = pcall(hl.get_monitor_at_cursor)
     if not ok or not mon then
@@ -171,8 +116,8 @@ end
 local function collect_candidates(windows, active_addr, active_ws, mx, my, mw, mh)
     local list = {}
     for _, w in pairs(windows) do
-        if w.address ~= active_addr and field(w, "mapped") and not field(w, "hidden") and not is_inactive_group_member(w) and not is_ghosted(w) and workspace_of(w) == active_ws then
-            local x, y, width, height = get_window_geometry(w)
+        if w.address ~= active_addr and field(w, "mapped") and not field(w, "hidden") and not is_inactive_group_member(w) and not has_tag(w, "ghosted") and workspace_of(w) == active_ws then
+            local x, y, width, height = util.geometry(w)
             if x and y and width and height then
                 local center_x, center_y = x + width / 2, y + height / 2
                 if center_x >= mx and center_x < mx + mw and center_y >= my and center_y < my + mh then
@@ -223,7 +168,7 @@ end
 
 local function choose_target(active_win, windows, cx)
     local mx, my, mw, mh = get_monitor_bounds()
-    local ax, ay, aw, ah = get_window_geometry(active_win)
+    local ax, ay, aw, ah = util.geometry(active_win)
 
     if mx and ax and ay and aw and ah then
         local candidates = collect_candidates(windows, active_win.address, workspace_of(active_win), mx, my, mw, mh)
@@ -268,19 +213,12 @@ end
 
 function M.toggle()
     local cursor = hl.get_cursor_pos()
-    if not cursor then 
-        return 
-    end
-    
-    local cx, cy = cursor.x, cursor.y
-
-    local active_win = hl.get_active_window()
-    local active_addr = active_win and active_win.address or "none"
-
     local windows = hl.get_windows()
-    if type(windows) ~= "table" then
+    if not cursor or type(windows) ~= "table" then
         return
     end
+    local cx, cy = cursor.x, cursor.y
+    local active_win = hl.get_active_window()
 
     -- Restore an ignored window before considering the active window. The
     -- active window can overlap a ghosted window, and checking it first would
@@ -288,70 +226,33 @@ function M.toggle()
     -- branch below. Do not restrict this lookup to the active workspace: a
     -- no-focus window cannot become active to satisfy that condition.
     for _, w in pairs(windows) do
-        if is_ghosted(w) then
-            local ghosted_addr = is_hovered_window(w, cx, cy)
-            if ghosted_addr then
-                local addr_str = "address:" .. ghosted_addr
-                local restore_mode = has_tag(w, "ghosted-fullscreen") and "fullscreen"
-                    or (has_tag(w, "ghosted-maximized") and "maximized" or nil)
-                hl.dispatch(hl.dsp.window.set_prop({ window = addr_str, prop = "no_focus", value = "0" }))
-                hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted", window = addr_str }))
-                hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted-fullscreen", window = addr_str }))
-                hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted-maximized", window = addr_str }))
-                focus_without_warp(addr_str)
-                if restore_mode then
-                    hl.dispatch(hl.dsp.window.fullscreen({ mode = restore_mode, action = "set" }))
-                end
-                return
-            end
+        if has_tag(w, "ghosted") and hovered(w, cx, cy) then
+            restore(w)
+            return
         end
     end
 
-    local active_ws = active_win and workspace_of(active_win)
-    local hovered_addr = active_win and is_hovered_window(active_win, cx, cy) or nil
-
-    if not hovered_addr then
+    local target = active_win and hovered(active_win, cx, cy) and active_win or nil
+    if not target then
+        local active_ws = active_win and workspace_of(active_win)
         for _, w in pairs(windows) do
-            if field(w, "visible") and workspace_of(w) == active_ws then
-                hovered_addr = is_hovered_window(w, cx, cy)
-                if hovered_addr then
-                    break
-                end
+            if field(w, "visible") and workspace_of(w) == active_ws and hovered(w, cx, cy) then
+                target = w
+                break
             end
         end
     end
+    if not target then
+        return
+    end
 
-    if hovered_addr then
-        local addr_str = "address:" .. hovered_addr
-        
-        if hovered_addr == active_addr then
-            local target = choose_target(active_win, windows, cx)
-            if not target then
-                return
-            end
-
-            local mode_to_restore = fullscreen_mode(active_win)
-
-            hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen", action = "unset" }))
-            hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset" }))
-            
-            hl.dispatch(hl.dsp.window.set_prop({ window = addr_str, prop = "no_focus", value = "1" }))
-            hl.dispatch(hl.dsp.window.tag({ tag = "+ghosted", window = addr_str }))
-            if mode_to_restore == "fullscreen" then
-                hl.dispatch(hl.dsp.window.tag({ tag = "+ghosted-fullscreen", window = addr_str }))
-            elseif mode_to_restore == "maximized" then
-                hl.dispatch(hl.dsp.window.tag({ tag = "+ghosted-maximized", window = addr_str }))
-            end
-            if target.monitor then
-                hl.dispatch(hl.dsp.focus({ monitor = target.monitor }))
-            else
-                hl.dispatch(hl.dsp.focus({ window = "address:" .. target.window }))
-            end
-        else
-            hl.dispatch(hl.dsp.window.set_prop({ window = addr_str, prop = "no_focus", value = "0" }))
-            hl.dispatch(hl.dsp.window.tag({ tag = "-ghosted", window = addr_str }))
-            focus_without_warp(addr_str)
+    if active_win and target.address == active_win.address then
+        local next_focus = choose_target(active_win, windows, cx)
+        if next_focus then
+            ghost(active_win, next_focus)
         end
+    else
+        restore(target)
     end
 end
 
@@ -361,10 +262,10 @@ function M.toggle_blur()
     local windows = hl.get_windows()
     local target = active_win
 
-    if cursor and type(windows) == "table" and not (active_win and is_hovered_window(active_win, cursor.x, cursor.y)) then
+    if cursor and type(windows) == "table" and not (active_win and hovered(active_win, cursor.x, cursor.y)) then
         local active_ws = active_win and workspace_of(active_win)
         for _, w in pairs(windows) do
-            if field(w, "visible") and workspace_of(w) == active_ws and is_hovered_window(w, cursor.x, cursor.y) then
+            if field(w, "visible") and workspace_of(w) == active_ws and hovered(w, cursor.x, cursor.y) then
                 target = w
                 break
             end
@@ -372,8 +273,7 @@ function M.toggle_blur()
     end
 
     if target then
-        local sign = has_tag(target, "blurred") and "-" or "+"
-        hl.dispatch(hl.dsp.window.tag({ tag = sign .. "blurred", window = "address:" .. target.address }))
+        util.set_tag(target, "blurred", not has_tag(target, "blurred"))
     end
 end
 

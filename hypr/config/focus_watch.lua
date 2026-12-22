@@ -4,6 +4,9 @@
 -- When a watched fullscreen window loses focus to the mouse rather than a
 -- bind, the cursor is put back on its edge and focus returns to it.
 
+local util = require("config/window_util")
+local field, has_tag = util.field, util.has_tag
+
 local LOG_PATH = (os.getenv("HOME") or "") .. "/.local/state/hypr-focus-watch.log"
 local MAX_KEYS = 8
 local MOUSE_REASONS = 1 << 0 | 1 << 7
@@ -31,27 +34,6 @@ local reasons = {
     { 1 << 17, "ghost window" },
     { 1 << 18, "other" },
 }
-
-local function field(obj, key)
-    local ok, value = pcall(function() return obj[key] end)
-    if ok then
-        return value
-    end
-    return nil
-end
-
-local function has_tag(w, wanted)
-    local tags = field(w, "tags") or {}
-    if type(tags) == "string" then
-        tags = { tags }
-    end
-    for _, tag in ipairs(tags) do
-        if tag == wanted then
-            return true
-        end
-    end
-    return false
-end
 
 local function describe_reason(code)
     code = tonumber(code)
@@ -156,8 +138,6 @@ hl.on("input.keyboard.key", function(ev, state)
     end
 end)
 
-local previous = nil
-
 local function snapshot(w)
     if not w then
         return nil
@@ -169,28 +149,12 @@ local function snapshot(w)
     }
 end
 
-local function find_window(address)
-    for _, w in pairs(hl.get_windows() or {}) do
-        if w.address == address then
-            return w
-        end
-    end
-    return nil
-end
-
-local function xy(v)
-    if type(v) ~= "table" and type(v) ~= "userdata" then
-        return nil
-    end
-    return field(v, "x") or field(v, 1), field(v, "y") or field(v, 2)
-end
-
 local function should_bounce(left, reason)
     reason = tonumber(reason) or 0
     if reason & MOUSE_REASONS == 0 or reason & DELIBERATE_REASONS ~= 0 then
         return nil
     end
-    local w = find_window(left.address)
+    local w = util.find(left.address)
     if not w or (tonumber(field(w, "fullscreen")) or 0) == 0 or has_tag(w, "ghosted") then
         return nil
     end
@@ -201,8 +165,7 @@ local pending_bounce = nil
 
 -- Deferred so the focus change that triggered it finishes first.
 local function bounce(w, cursor)
-    local x, y = xy(field(w, "at"))
-    local width, height = xy(field(w, "size"))
+    local x, y, width, height = util.geometry(w)
     local address = w.address
     pending_bounce = hl.timer(function()
         if x and width and cursor then
@@ -214,7 +177,7 @@ local function bounce(w, cursor)
     end, { timeout = 1, type = "oneshot" })
 end
 
-previous = snapshot(hl.get_active_window())
+local previous = snapshot(hl.get_active_window())
 
 local function on_active(w, reason)
     local current = snapshot(w)
