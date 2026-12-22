@@ -116,7 +116,7 @@ benchmark).
   needs Neovim 0.11 or newer. Plugins are managed by
   [lazy.nvim](https://github.com/folke/lazy.nvim) and pinned in
   `nvim/lazy-lock.json`. Keymap hints come from which-key: press `,` and wait
-  for the menu. Progress and decisions are tracked in `TODO.md`.
+  for the menu. Open work and decisions are tracked in `TODO.md`.
 - **Vim** (`vim/vimrc`, symlinked to `~/.vimrc`) is a basic fallback with syntax
   highlighting, Copilot, and EditorConfig. Its plugins are cloned into
   `~/.vim/pack/plugins/start`. `install.sh` replaces `~/.vim` on every run.
@@ -158,7 +158,7 @@ next keys you can press. Use `,f`, `,g`, `,d`, and `,c` to see their groups.
 | `,gh` | History of the current file | diffview |
 | Click gutter | Preview the hunk under the click | gitsigns |
 | `:Git`, `:Gblame`, `:Gdiffsplit` | Git commands | vim-fugitive |
-| `s` | Jump to any visible text: press `s`, type letters, press the label | flash |
+| `s` | Jump to any visible text: press `s`, type letters, press the pink label | flash |
 | Select lines (visual), then `ga` and a delimiter such as `=` or `:` | Align text on a character | mini.align |
 | `,dd` | Show the diagnostic under the cursor | nvim-lint |
 | `,dl` | List diagnostics in the location list | nvim-lint |
@@ -189,7 +189,7 @@ skips the restore.
 - **lualine:** statusline (branch, diff, diagnostics).
 - **bufferline:** the open buffers as tabs across the top. Clicking a tab switches to it.
 - **which-key:** keymap hints (see above).
-- **mini.pairs:** adds closing brackets and quotes as you type. Check how it handles closers if it gets in the way.
+- **mini.pairs:** adds closing brackets as you type, and closing quotes when the rest of the line is blank. Typing a closer steps over one that's already next.
 - **mini.trailspace:** highlights trailing whitespace.
 - **editorconfig-vim:** applies a project's `.editorconfig`, which overrides these defaults.
 - **blink.cmp:** the completion menu for file paths, snippets, and open buffers.

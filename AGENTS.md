@@ -7,8 +7,11 @@ into `$HOME` and overwrites existing configs without prompting.
 
 - The editor plan lives in `TODO.md`. Read it before changing anything under
   `nvim/`, `vim/`, or the editor parts of `install.sh` and `README.md`.
-- Update `TODO.md` in the same change as any editor work. Check items off only
-  after they're verified, and add new decisions under "Decisions".
+- `TODO.md` lists only work that isn't finished. Add open editor work there,
+  and delete an item once it's done and verified instead of checking it off.
+  Record new decisions under "Decisions".
+- Before every commit, read `TODO.md` and update it: remove finished items,
+  add new open ones, and make sure it matches the change being committed.
 - `nvim/` is the main editor (Neovim 0.11+, lazy.nvim, Lua). `vim/vimrc` is a
   basic fallback with no IDE features. Don't add LSP, file trees, or git UI to it.
 - Don't add keybinding-only plugins. Plugins must do real work.
