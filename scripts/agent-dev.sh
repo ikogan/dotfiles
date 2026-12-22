@@ -429,17 +429,22 @@ extract_json() {
   printf '%s' "$1" | grep -E '^\{' | tail -1
 }
 
+# Print the devcontainer's resolved configuration (with the merged
+# configuration) as JSON, or nothing when the CLI can't read it.
+merged_devcontainer_config() {
+  extract_json "$(devcontainer read-configuration \
+      --workspace-folder "$WORKSPACE_DIR" \
+      --config "$DEVCONTAINER_JSON" \
+      --include-merged-configuration 2>/dev/null)"
+}
+
 # Return 0 if the devcontainer (per its resolved configuration) already has a
 # mount whose target equals $1, 1 otherwise. Used to avoid passing a duplicate
 # --mount (Docker rejects duplicate mount points).
 devcontainer_mounts_have_target() {
-  local target="$1" rc_raw rc_json mounts
+  local target="$1" rc_json mounts
   has_cmd devcontainer || return 1
-  rc_raw="$(devcontainer read-configuration \
-      --workspace-folder "$WORKSPACE_DIR" \
-      --config "$DEVCONTAINER_JSON" \
-      --include-merged-configuration 2>/dev/null)"
-  rc_json="$(extract_json "$rc_raw")"
+  rc_json="$(merged_devcontainer_config)"
   [[ -n "$rc_json" ]] || return 1
 
   if has_cmd jq; then
@@ -456,13 +461,9 @@ devcontainer_mounts_have_target() {
 # Print the home directory of the devcontainer's remote user (where gpg looks
 # for ~/.gnupg). Prints nothing when the remote user can't be determined.
 devcontainer_remote_home() {
-  local rc_raw rc_json user
+  local rc_json user
   has_cmd devcontainer && has_cmd jq || return 0
-  rc_raw="$(devcontainer read-configuration \
-      --workspace-folder "$WORKSPACE_DIR" \
-      --config "$DEVCONTAINER_JSON" \
-      --include-merged-configuration 2>/dev/null)"
-  rc_json="$(extract_json "$rc_raw")"
+  rc_json="$(merged_devcontainer_config)"
   user="$(jq -r '.mergedConfiguration.remoteUser // .configuration.remoteUser // empty' <<<"$rc_json" 2>/dev/null)"
   case "$user" in
     "") return 0 ;;
@@ -478,13 +479,9 @@ devcontainer_remote_home() {
 # Printing nothing means no override is needed. Used with `--override-config`,
 # so devcontainer.json itself is never edited.
 devcontainer_agent_override() {
-  local rc_raw rc_json stripped tmp gc="" sk="" hm=""
+  local rc_json stripped tmp gc="" sk="" hm=""
   has_cmd devcontainer || return 0
-  rc_raw="$(devcontainer read-configuration \
-      --workspace-folder "$WORKSPACE_DIR" \
-      --config "$DEVCONTAINER_JSON" \
-      --include-merged-configuration 2>/dev/null)"
-  rc_json="$(extract_json "$rc_raw")"
+  rc_json="$(merged_devcontainer_config)"
   [[ -n "$rc_json" ]] || return 0
   [[ -f "$HOME/.gitconfig" ]] && gc="type=bind,source=$HOME/.gitconfig,target=$HOME/.gitconfig,readonly"
   # The dotfiles' agent skills, mounted read-only at the skills directory of
@@ -553,13 +550,9 @@ if isinstance(cfg, dict):
 # resolved to absolute paths first — otherwise the CLI resolves them relative to
 # the temp file's directory instead of `.devcontainer/`.
 devcontainer_build_override_with_label() {
-  local id="$1" rc_raw rc_json stripped tmp cfgdir
+  local id="$1" rc_json stripped tmp cfgdir
   has_cmd devcontainer || return 0
-  rc_raw="$(devcontainer read-configuration \
-      --workspace-folder "$WORKSPACE_DIR" \
-      --config "$DEVCONTAINER_JSON" \
-      --include-merged-configuration 2>/dev/null)"
-  rc_json="$(extract_json "$rc_raw")"
+  rc_json="$(merged_devcontainer_config)"
   [[ -n "$rc_json" ]] || return 0
 
   # Directory the devcontainer.json lives in (relative build paths resolve here).

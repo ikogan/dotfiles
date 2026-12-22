@@ -368,23 +368,8 @@ translate_opencode_config() {
       warn "failed to translate $OPENCODE_CONFIG with jq"
       return 1
     fi
-    if cmp -s "$tmp" "$OPENCODE_CONFIG"; then
-      rm -f "$tmp"
-      info "OpenCode MCP config is already current"
-      return 0
-    fi
-    if mv "$tmp" "$OPENCODE_CONFIG"; then
-      info "translated $OPENCODE_CONFIG"
-      return 0
-    fi
-    rm -f "$tmp"
-    warn "failed to update $OPENCODE_CONFIG"
-    return 1
-  fi
-
-  # python3 fallback
-  if has_cmd python3; then
-    S="$servers" python3 - "$OPENCODE_CONFIG" > "$tmp" <<'PY'
+  elif has_cmd python3; then
+    if ! S="$servers" python3 - "$OPENCODE_CONFIG" > "$tmp" <<'PY'
 import json, os, sys
 with open(sys.argv[1]) as f:
     cfg = json.load(f)
@@ -396,23 +381,29 @@ servers = mcp.setdefault("servers", {})
 servers.update({name: {"type": "remote", **spec} for name, spec in shared.items()})
 json.dump(cfg, sys.stdout, indent=2)
 PY
-    rc=$?
-    if [[ $rc -eq 0 ]]; then
-      if cmp -s "$tmp" "$OPENCODE_CONFIG"; then
-        rm -f "$tmp"
-        info "OpenCode MCP config is already current"
-        return 0
-      fi
-      if mv "$tmp" "$OPENCODE_CONFIG"; then
-        info "translated $OPENCODE_CONFIG"
-        return 0
-      fi
+    then
+      rm -f "$tmp"
+      warn "failed to translate $OPENCODE_CONFIG with python3"
+      return 1
     fi
+  else
+    rm -f "$tmp"
+    warn "jq/python3 unavailable; skipping opencode config translation"
+    return 0
   fi
 
+  if cmp -s "$tmp" "$OPENCODE_CONFIG"; then
+    rm -f "$tmp"
+    info "OpenCode MCP config is already current"
+    return 0
+  fi
+  if mv "$tmp" "$OPENCODE_CONFIG"; then
+    info "translated $OPENCODE_CONFIG"
+    return 0
+  fi
   rm -f "$tmp"
-  warn "jq/python3 unavailable; skipping opencode config translation"
-  return 0
+  warn "failed to update $OPENCODE_CONFIG"
+  return 1
 }
 
 # --- copilot config ---------------------------------------------------------
